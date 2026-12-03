@@ -1424,6 +1424,42 @@ static GdkPixbuf *load_safe_icon(const char *icon_name, int size) {
     return pix;
 }
 
+static GdkPixbuf *get_cached_icon_by_ext(gboolean is_dir, const char *name, int size) {
+    if (is_dir) {
+        GdkPixbuf *pix = load_safe_icon("folder", size);
+        if (!pix) pix = load_safe_icon("inode-directory", size);
+        return pix;
+    }
+    const char *icn = "text-x-generic";
+    if (name) {
+        const char *ext = strrchr(name, '.');
+        if (g_ascii_strcasecmp(name, "Makefile") == 0 || g_ascii_strcasecmp(name, "CMakeLists.txt") == 0) {
+            icn = "text-x-script";
+        } else if (ext) {
+            if (g_ascii_strcasecmp(ext, ".png") == 0 || g_ascii_strcasecmp(ext, ".jpg") == 0 ||
+                g_ascii_strcasecmp(ext, ".jpeg") == 0 || g_ascii_strcasecmp(ext, ".gif") == 0 ||
+                g_ascii_strcasecmp(ext, ".webp") == 0 || g_ascii_strcasecmp(ext, ".bmp") == 0) {
+                icn = "image-x-generic";
+            } else if (g_ascii_strcasecmp(ext, ".mp3") == 0 || g_ascii_strcasecmp(ext, ".flac") == 0 || g_ascii_strcasecmp(ext, ".wav") == 0) {
+                icn = "audio-x-generic";
+            } else if (g_ascii_strcasecmp(ext, ".mp4") == 0 || g_ascii_strcasecmp(ext, ".mkv") == 0 || g_ascii_strcasecmp(ext, ".avi") == 0) {
+                icn = "video-x-generic";
+            } else if (g_ascii_strcasecmp(ext, ".zip") == 0 || g_ascii_strcasecmp(ext, ".tar") == 0 || g_ascii_strcasecmp(ext, ".gz") == 0 || g_ascii_strcasecmp(ext, ".xz") == 0 || g_ascii_strcasecmp(ext, ".7z") == 0 || g_ascii_strcasecmp(ext, ".rar") == 0) {
+                icn = "package-x-generic";
+            } else if (g_ascii_strcasecmp(ext, ".c") == 0 || g_ascii_strcasecmp(ext, ".cpp") == 0 || g_ascii_strcasecmp(ext, ".h") == 0) {
+                icn = "text-x-csrc";
+            } else if (g_ascii_strcasecmp(ext, ".py") == 0 || g_ascii_strcasecmp(ext, ".sh") == 0) {
+                icn = "text-x-script";
+            } else if (g_ascii_strcasecmp(ext, ".pdf") == 0) {
+                icn = "x-office-document";
+            }
+        }
+    }
+    GdkPixbuf *pix = load_safe_icon(icn, size);
+    if (!pix) pix = load_safe_icon("text-x-generic", size);
+    return pix;
+}
+
 static GdkPixbuf *get_fast_file_icon(gboolean is_dir, const char *full_path, const char *name, int size) {
     GdkPixbuf *pix = NULL;
     if (is_dir) {
@@ -3818,6 +3854,21 @@ typedef struct {
     int match_count;
 } BrootMatch;
 
+typedef struct {
+    char *markup;
+    char *size_str;
+    char *full_path;
+    char *name;
+    gboolean is_dir;
+} BrootReadyRow;
+
+typedef struct {
+    gint ref_count;
+    pthread_mutex_t lock;
+    GPtrArray *items;
+    gboolean done;
+} BrootIndexStore;
+
 enum {
     BR_COL_ICON,
     BR_COL_MARKUP,
@@ -3828,6 +3879,7 @@ enum {
 };
 
 typedef struct {
+    gint ref_count;
     GtkWidget *dialog;
     GtkWidget *entry;
     GtkWidget *hidden_chk;
@@ -3837,13 +3889,14 @@ typedef struct {
 
     char *root_dir;
     gboolean include_hidden;
-    GCancellable *cancellable;
-    GThread *worker;
+    BrootIndexStore *index_store;
+    GCancellable *index_cancel;
+    GCancellable *search_cancel;
     pthread_mutex_t lock;
-    GPtrArray *indexed_items;
-    gboolean indexing_done;
-    gboolean closed;
+    guint search_gen;
+    guint debounce_id;
     guint update_timer_id;
+    gboolean closed;
 } BrootSearchCtx;
 
 static void free_broot_index_item(gpointer data) {
@@ -3855,6 +3908,55 @@ static void free_broot_index_item(gpointer data) {
     g_free(it);
 }
 
+static void free_broot_ready_row(gpointer data) {
+    BrootReadyRow *r = data;
+    if (!r) return;
+    g_free(r->markup);
+    g_free(r->size_str);
+    g_free(r->full_path);
+    g_free(r->name);
+    g_free(r);
+}
+
+static BrootIndexStore *broot_index_store_new(void) {
+    BrootIndexStore *st = g_new0(BrootIndexStore, 1);
+    st->ref_count = 1;
+    pthread_mutex_init(&st->lock, NULL);
+    st->items = g_ptr_array_new_with_free_func(free_broot_index_item);
+    return st;
+}
+
+static BrootIndexStore *broot_index_store_ref(BrootIndexStore *st) {
+    if (st) g_atomic_int_inc(&st->ref_count);
+    return st;
+}
+
+static void broot_index_store_unref(BrootIndexStore *st) {
+    if (!st) return;
+    if (g_atomic_int_dec_and_test(&st->ref_count)) {
+        g_ptr_array_free(st->items, TRUE);
+        pthread_mutex_destroy(&st->lock);
+        g_free(st);
+    }
+}
+
+static BrootSearchCtx *broot_ctx_ref(BrootSearchCtx *ctx) {
+    if (ctx) g_atomic_int_inc(&ctx->ref_count);
+    return ctx;
+}
+
+static void broot_ctx_unref(BrootSearchCtx *ctx) {
+    if (!ctx) return;
+    if (g_atomic_int_dec_and_test(&ctx->ref_count)) {
+        if (ctx->index_store) broot_index_store_unref(ctx->index_store);
+        if (ctx->index_cancel) g_object_unref(ctx->index_cancel);
+        if (ctx->search_cancel) g_object_unref(ctx->search_cancel);
+        pthread_mutex_destroy(&ctx->lock);
+        g_free(ctx->root_dir);
+        g_free(ctx);
+    }
+}
+
 static int compare_broot_matches(gconstpointer a, gconstpointer b) {
     const BrootMatch *ma = *(const BrootMatch **)a;
     const BrootMatch *mb = *(const BrootMatch **)b;
@@ -3863,8 +3965,17 @@ static int compare_broot_matches(gconstpointer a, gconstpointer b) {
     return g_utf8_collate(ma->item->rel_path, mb->item->rel_path);
 }
 
-static void broot_walk_recursive(BrootSearchCtx *ctx, const char *abs_dir, const char *rel_prefix) {
-    if (g_cancellable_is_cancelled(ctx->cancellable)) return;
+typedef struct {
+    BrootIndexStore *store;
+    GCancellable *cancel;
+    gboolean include_hidden;
+    char *abs_dir;
+    char *rel_prefix;
+} BrootSubdirTask;
+
+static void broot_walk_subtree(BrootIndexStore *store, GCancellable *cancel, gboolean include_hidden,
+                               const char *abs_dir, const char *rel_prefix) {
+    if (g_cancellable_is_cancelled(cancel)) return;
 
     DIR *dir = opendir(abs_dir);
     if (!dir) return;
@@ -3875,10 +3986,10 @@ static void broot_walk_recursive(BrootSearchCtx *ctx, const char *abs_dir, const
 
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
-        if (g_cancellable_is_cancelled(ctx->cancellable)) break;
+        if (g_cancellable_is_cancelled(cancel)) break;
         const char *name = ent->d_name;
         if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
-        if (!ctx->include_hidden && name[0] == '.') continue;
+        if (!include_hidden && name[0] == '.') continue;
 
         struct stat st;
         gboolean is_dir = FALSE;
@@ -3909,60 +4020,218 @@ static void broot_walk_recursive(BrootSearchCtx *ctx, const char *abs_dir, const
 
     gboolean limit_hit = FALSE;
     if (batch->len > 0) {
-        pthread_mutex_lock(&ctx->lock);
+        pthread_mutex_lock(&store->lock);
         for (guint i = 0; i < batch->len; i++) {
             BrootIndexItem *it = g_ptr_array_index(batch, i);
-            if (ctx->indexed_items->len < 100000) {
-                g_ptr_array_add(ctx->indexed_items, it);
+            if (store->items->len < 120000) {
+                g_ptr_array_add(store->items, it);
             } else {
                 limit_hit = TRUE;
                 free_broot_index_item(it);
             }
         }
-        pthread_mutex_unlock(&ctx->lock);
+        pthread_mutex_unlock(&store->lock);
     }
     g_ptr_array_free(batch, TRUE);
 
     if (!limit_hit) {
         for (guint i = 0; i < subdirs->len; i++) {
-            if (g_cancellable_is_cancelled(ctx->cancellable)) break;
+            if (g_cancellable_is_cancelled(cancel)) break;
             BrootIndexItem *sd = g_ptr_array_index(subdirs, i);
-            broot_walk_recursive(ctx, sd->full_path, sd->rel_path);
+            broot_walk_subtree(store, cancel, include_hidden, sd->full_path, sd->rel_path);
         }
     }
     g_ptr_array_free(subdirs, TRUE);
 }
 
-static gpointer broot_indexer_worker(gpointer data) {
-    BrootSearchCtx *ctx = data;
-    broot_walk_recursive(ctx, ctx->root_dir, "");
-    pthread_mutex_lock(&ctx->lock);
-    ctx->indexing_done = TRUE;
-    pthread_mutex_unlock(&ctx->lock);
+static void broot_pool_worker(gpointer data, gpointer user_data) {
+    (void)user_data;
+    BrootSubdirTask *task = data;
+    if (!g_cancellable_is_cancelled(task->cancel)) {
+        broot_walk_subtree(task->store, task->cancel, task->include_hidden, task->abs_dir, task->rel_prefix);
+    }
+    broot_index_store_unref(task->store);
+    g_object_unref(task->cancel);
+    g_free(task->abs_dir);
+    g_free(task->rel_prefix);
+    g_free(task);
+}
+
+typedef struct {
+    BrootSearchCtx *ctx;
+    BrootIndexStore *store;
+    GCancellable *cancel;
+    char *root_dir;
+    gboolean include_hidden;
+} BrootIndexerArgs;
+
+static gpointer broot_indexer_coordinator(gpointer data) {
+    BrootIndexerArgs *args = data;
+    DIR *dir = opendir(args->root_dir);
+    if (dir) {
+        int dfd = dirfd(dir);
+        GPtrArray *top_batch = g_ptr_array_new();
+        GPtrArray *top_subdirs = g_ptr_array_new();
+
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            if (g_cancellable_is_cancelled(args->cancel)) break;
+            const char *name = ent->d_name;
+            if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+            if (!args->include_hidden && name[0] == '.') continue;
+
+            struct stat st;
+            gboolean is_dir = FALSE;
+            goffset sz = 0;
+            if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                is_dir = S_ISDIR(st.st_mode);
+                sz = st.st_size;
+            }
+
+            BrootIndexItem *it = g_new0(BrootIndexItem, 1);
+            it->name = g_strdup(name);
+            it->rel_path = g_strdup(name);
+            it->full_path = g_build_filename(args->root_dir, name, NULL);
+            it->size = sz;
+            it->is_dir = is_dir;
+            g_ptr_array_add(top_batch, it);
+
+            if (is_dir && !S_ISLNK(st.st_mode)) {
+                g_ptr_array_add(top_subdirs, it);
+            }
+        }
+        closedir(dir);
+
+        if (top_batch->len > 0) {
+            pthread_mutex_lock(&args->store->lock);
+            for (guint i = 0; i < top_batch->len; i++) {
+                g_ptr_array_add(args->store->items, g_ptr_array_index(top_batch, i));
+            }
+            pthread_mutex_unlock(&args->store->lock);
+        }
+        g_ptr_array_free(top_batch, TRUE);
+
+        int num_cores = g_get_num_processors();
+        int tc = (num_cores > 2) ? (num_cores > 8 ? 8 : num_cores) : 2;
+        GThreadPool *pool = g_thread_pool_new(broot_pool_worker, NULL, tc, FALSE, NULL);
+        for (guint i = 0; i < top_subdirs->len; i++) {
+            if (g_cancellable_is_cancelled(args->cancel)) break;
+            BrootIndexItem *sd = g_ptr_array_index(top_subdirs, i);
+            BrootSubdirTask *t = g_new0(BrootSubdirTask, 1);
+            t->store = broot_index_store_ref(args->store);
+            t->cancel = g_object_ref(args->cancel);
+            t->include_hidden = args->include_hidden;
+            t->abs_dir = g_strdup(sd->full_path);
+            t->rel_prefix = g_strdup(sd->rel_path);
+            g_thread_pool_push(pool, t, NULL);
+        }
+        g_ptr_array_free(top_subdirs, TRUE);
+        g_thread_pool_free(pool, FALSE, TRUE);
+    }
+
+    pthread_mutex_lock(&args->store->lock);
+    args->store->done = TRUE;
+    pthread_mutex_unlock(&args->store->lock);
+
+    broot_index_store_unref(args->store);
+    g_object_unref(args->cancel);
+    broot_ctx_unref(args->ctx);
+    g_free(args->root_dir);
+    g_free(args);
     return NULL;
 }
 
-static void broot_refresh_results(BrootSearchCtx *ctx) {
-    if (!ctx || ctx->closed || !ctx->store) return;
+typedef struct {
+    BrootSearchCtx *ctx;
+    guint gen;
+    GPtrArray *rows;
+    guint total_indexed;
+    guint total_matches;
+    gboolean indexing_done;
+} BrootSearchResult;
 
-    const char *query = gtk_entry_get_text(GTK_ENTRY(ctx->entry));
-    gboolean has_query = (query && *query != '\0');
+static gboolean apply_broot_results_idle(gpointer data) {
+    BrootSearchResult *res = data;
+    BrootSearchCtx *ctx = res->ctx;
+
+    if (!ctx->closed && res->gen == ctx->search_gen && ctx->store && GTK_IS_LIST_STORE(ctx->store)) {
+        gtk_list_store_clear(ctx->store);
+        for (guint i = 0; i < res->rows->len; i++) {
+            BrootReadyRow *r = g_ptr_array_index(res->rows, i);
+            GdkPixbuf *pix = get_cached_icon_by_ext(r->is_dir, r->name, 18);
+            GtkTreeIter iter;
+            gtk_list_store_insert_with_values(ctx->store, &iter, -1,
+                                              BR_COL_ICON, pix,
+                                              BR_COL_MARKUP, r->markup,
+                                              BR_COL_SIZE, r->size_str,
+                                              BR_COL_FULL_PATH, r->full_path,
+                                              BR_COL_IS_DIR, r->is_dir,
+                                              -1);
+            if (pix) g_object_unref(pix);
+        }
+
+        GtkTreeIter first;
+        if (gtk_tree_model_get_iter_first(GTK_TREE_MODEL(ctx->store), &first)) {
+            GtkTreePath *p = gtk_tree_model_get_path(GTK_TREE_MODEL(ctx->store), &first);
+            GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
+            gtk_tree_selection_select_path(sel, p);
+            gtk_tree_view_set_cursor(GTK_TREE_VIEW(ctx->tree_view), p, NULL, FALSE);
+            gtk_tree_path_free(p);
+        }
+
+        char status_buf[256];
+        snprintf(status_buf, sizeof(status_buf), "%s: %u items | Matches: %u%s",
+                 res->indexing_done ? "Indexed" : "Indexing...",
+                 res->total_indexed,
+                 res->total_matches,
+                 res->total_matches > 200 ? " (showing top 200)" : "");
+        gtk_label_set_text(GTK_LABEL(ctx->status_lbl), status_buf);
+    }
+
+    g_ptr_array_free(res->rows, TRUE);
+    broot_ctx_unref(ctx);
+    g_free(res);
+    return G_SOURCE_REMOVE;
+}
+
+typedef struct {
+    BrootSearchCtx *ctx;
+    BrootIndexStore *store;
+    GCancellable *cancel;
+    guint gen;
+    char *query;
+} BrootSearchTask;
+
+static gpointer broot_search_worker(gpointer data) {
+    BrootSearchTask *task = data;
+    BrootIndexStore *store = task->store;
+    const char *query = task->query;
+    gboolean has_query = (query && *query != ' ');
     gboolean has_slash = (has_query && strchr(query, '/') != NULL);
+
+    pthread_mutex_lock(&store->lock);
+    guint len = store->items->len;
+    gboolean done = store->done;
+    BrootIndexItem **snap = len > 0 ? g_new(BrootIndexItem *, len) : NULL;
+    if (snap) {
+        memcpy(snap, store->items->pdata, sizeof(BrootIndexItem *) * len);
+    }
+    pthread_mutex_unlock(&store->lock);
 
     GPtrArray *matches = g_ptr_array_new_with_free_func(g_free);
 
-    pthread_mutex_lock(&ctx->lock);
-    guint total_indexed = ctx->indexed_items->len;
-    gboolean done = ctx->indexing_done;
-
-    for (guint i = 0; i < total_indexed; i++) {
-        BrootIndexItem *it = g_ptr_array_index(ctx->indexed_items, i);
+    for (guint i = 0; i < len; i++) {
+        if ((i & 511) == 0 && g_cancellable_is_cancelled(task->cancel)) {
+            break;
+        }
+        BrootIndexItem *it = snap[i];
         if (!has_query) {
             if (matches->len < 200) {
                 BrootMatch *m = g_new0(BrootMatch, 1);
                 m->item = it;
-                m->score = 0;
                 g_ptr_array_add(matches, m);
+            } else {
+                break;
             }
             continue;
         }
@@ -3974,11 +4243,9 @@ static void broot_refresh_results(BrootSearchCtx *ctx) {
         if (has_slash) {
             score = broot_fuzzy_score(query, it->rel_path, pos, 256, &cnt);
         } else {
-
             int name_score = broot_fuzzy_score(query, it->name, pos, 256, &cnt);
             if (name_score > 0) {
                 score = name_score + 100;
-
                 int name_off = (int)(strlen(it->rel_path) - strlen(it->name));
                 for (int k = 0; k < cnt; k++) pos[k] += name_off;
             } else {
@@ -3995,68 +4262,84 @@ static void broot_refresh_results(BrootSearchCtx *ctx) {
             g_ptr_array_add(matches, m);
         }
     }
-    pthread_mutex_unlock(&ctx->lock);
 
-    if (has_query && matches->len > 1) {
-        g_ptr_array_sort(matches, compare_broot_matches);
+    g_free(snap);
+
+    if (!g_cancellable_is_cancelled(task->cancel)) {
+        if (has_query && matches->len > 1) {
+            g_ptr_array_sort(matches, compare_broot_matches);
+        }
+
+        guint limit = matches->len < 200 ? matches->len : 200;
+        GPtrArray *rows = g_ptr_array_new_with_free_func(free_broot_ready_row);
+        for (guint i = 0; i < limit; i++) {
+            BrootMatch *m = g_ptr_array_index(matches, i);
+            BrootIndexItem *it = m->item;
+            BrootReadyRow *r = g_new0(BrootReadyRow, 1);
+            r->markup = has_query
+                ? build_highlighted_markup(it->rel_path, m->match_pos, m->match_count)
+                : g_markup_escape_text(it->rel_path, -1);
+            r->size_str = format_size(it->size, it->is_dir);
+            r->full_path = g_strdup(it->full_path);
+            r->name = g_strdup(it->name);
+            r->is_dir = it->is_dir;
+            g_ptr_array_add(rows, r);
+        }
+
+        BrootSearchResult *res = g_new0(BrootSearchResult, 1);
+        res->ctx = broot_ctx_ref(task->ctx);
+        res->gen = task->gen;
+        res->rows = rows;
+        res->total_indexed = len;
+        res->total_matches = matches->len;
+        res->indexing_done = done;
+        g_idle_add(apply_broot_results_idle, res);
     }
-
-    gtk_list_store_clear(ctx->store);
-    guint limit = matches->len < 200 ? matches->len : 200;
-
-    for (guint i = 0; i < limit; i++) {
-        BrootMatch *m = g_ptr_array_index(matches, i);
-        BrootIndexItem *it = m->item;
-        GdkPixbuf *pix = get_fast_file_icon(it->is_dir, it->full_path, it->name, 18);
-        char *sz_str = format_size(it->size, it->is_dir);
-        char *markup = has_query
-            ? build_highlighted_markup(it->rel_path, m->match_pos, m->match_count)
-            : g_markup_escape_text(it->rel_path, -1);
-
-        GtkTreeIter iter;
-        gtk_list_store_append(ctx->store, &iter);
-        gtk_list_store_set(ctx->store, &iter,
-                           BR_COL_ICON, pix,
-                           BR_COL_MARKUP, markup,
-                           BR_COL_SIZE, sz_str,
-                           BR_COL_FULL_PATH, it->full_path,
-                           BR_COL_IS_DIR, it->is_dir,
-                           -1);
-
-        if (pix) g_object_unref(pix);
-        g_free(sz_str);
-        g_free(markup);
-    }
-
-    GtkTreeIter first;
-    if (gtk_tree_model_get_iter_first(GTK_TREE_MODEL(ctx->store), &first)) {
-        GtkTreePath *p = gtk_tree_model_get_path(GTK_TREE_MODEL(ctx->store), &first);
-        GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
-        gtk_tree_selection_select_path(sel, p);
-        gtk_tree_view_set_cursor(GTK_TREE_VIEW(ctx->tree_view), p, NULL, FALSE);
-        gtk_tree_path_free(p);
-    }
-
-    char status_buf[256];
-    snprintf(status_buf, sizeof(status_buf), "%s: %u items | Matches: %u%s",
-             done ? "Indexed" : "Indexing...",
-             total_indexed,
-             matches->len,
-             matches->len > 200 ? " (showing top 200)" : "");
-    gtk_label_set_text(GTK_LABEL(ctx->status_lbl), status_buf);
 
     g_ptr_array_free(matches, TRUE);
+    broot_index_store_unref(store);
+    g_object_unref(task->cancel);
+    broot_ctx_unref(task->ctx);
+    g_free(task->query);
+    g_free(task);
+    return NULL;
+}
+
+static void broot_schedule_search(BrootSearchCtx *ctx) {
+    if (!ctx || ctx->closed) return;
+
+    pthread_mutex_lock(&ctx->lock);
+    if (ctx->search_cancel) {
+        g_cancellable_cancel(ctx->search_cancel);
+        g_object_unref(ctx->search_cancel);
+    }
+    ctx->search_cancel = g_cancellable_new();
+    ctx->search_gen++;
+    guint gen = ctx->search_gen;
+    GCancellable *cancel = g_object_ref(ctx->search_cancel);
+    BrootIndexStore *store = broot_index_store_ref(ctx->index_store);
+    pthread_mutex_unlock(&ctx->lock);
+
+    BrootSearchTask *task = g_new0(BrootSearchTask, 1);
+    task->ctx = broot_ctx_ref(ctx);
+    task->store = store;
+    task->cancel = cancel;
+    task->gen = gen;
+    task->query = g_strdup(gtk_entry_get_text(GTK_ENTRY(ctx->entry)));
+
+    GThread *t = g_thread_new("broot-search", broot_search_worker, task);
+    if (t) g_thread_unref(t);
 }
 
 static gboolean broot_timer_tick(gpointer data) {
     BrootSearchCtx *ctx = data;
     if (!ctx || ctx->closed) return G_SOURCE_REMOVE;
 
-    broot_refresh_results(ctx);
+    broot_schedule_search(ctx);
 
-    pthread_mutex_lock(&ctx->lock);
-    gboolean done = ctx->indexing_done;
-    pthread_mutex_unlock(&ctx->lock);
+    pthread_mutex_lock(&ctx->index_store->lock);
+    gboolean done = ctx->index_store->done;
+    pthread_mutex_unlock(&ctx->index_store->lock);
 
     if (done) {
         ctx->update_timer_id = 0;
@@ -4095,31 +4378,55 @@ static void broot_activate_selected(BrootSearchCtx *ctx, gboolean reveal_in_fold
     }
 }
 
+static gboolean broot_debounce_cb(gpointer data) {
+    BrootSearchCtx *ctx = data;
+    ctx->debounce_id = 0;
+    broot_schedule_search(ctx);
+    return G_SOURCE_REMOVE;
+}
+
 static void on_broot_entry_changed(GtkEditable *editable, gpointer data) {
     (void)editable;
-    broot_refresh_results((BrootSearchCtx *)data);
+    BrootSearchCtx *ctx = data;
+    if (ctx->debounce_id > 0) {
+        g_source_remove(ctx->debounce_id);
+        ctx->debounce_id = 0;
+    }
+    ctx->debounce_id = g_timeout_add(35, broot_debounce_cb, ctx);
+}
+
+static void broot_start_indexing(BrootSearchCtx *ctx) {
+    pthread_mutex_lock(&ctx->lock);
+    if (ctx->index_cancel) {
+        g_cancellable_cancel(ctx->index_cancel);
+        g_object_unref(ctx->index_cancel);
+    }
+    if (ctx->index_store) {
+        broot_index_store_unref(ctx->index_store);
+    }
+    ctx->index_cancel = g_cancellable_new();
+    ctx->index_store = broot_index_store_new();
+
+    BrootIndexerArgs *args = g_new0(BrootIndexerArgs, 1);
+    args->ctx = broot_ctx_ref(ctx);
+    args->store = broot_index_store_ref(ctx->index_store);
+    args->cancel = g_object_ref(ctx->index_cancel);
+    args->root_dir = g_strdup(ctx->root_dir);
+    args->include_hidden = ctx->include_hidden;
+    pthread_mutex_unlock(&ctx->lock);
+
+    GThread *t = g_thread_new("broot-indexer", broot_indexer_coordinator, args);
+    if (t) g_thread_unref(t);
+
+    if (ctx->update_timer_id == 0) {
+        ctx->update_timer_id = g_timeout_add(140, broot_timer_tick, ctx);
+    }
 }
 
 static void on_broot_hidden_toggled(GtkToggleButton *btn, gpointer data) {
     BrootSearchCtx *ctx = data;
-    g_cancellable_cancel(ctx->cancellable);
-    if (ctx->worker) {
-        g_thread_join(ctx->worker);
-        ctx->worker = NULL;
-    }
-    g_object_unref(ctx->cancellable);
-    ctx->cancellable = g_cancellable_new();
-
-    pthread_mutex_lock(&ctx->lock);
-    g_ptr_array_set_size(ctx->indexed_items, 0);
-    ctx->indexing_done = FALSE;
-    pthread_mutex_unlock(&ctx->lock);
-
     ctx->include_hidden = gtk_toggle_button_get_active(btn);
-    ctx->worker = g_thread_new("broot-indexer", broot_indexer_worker, ctx);
-    if (ctx->update_timer_id == 0) {
-        ctx->update_timer_id = g_timeout_add(120, broot_timer_tick, ctx);
-    }
+    broot_start_indexing(ctx);
 }
 
 static void on_broot_row_activated(GtkTreeView *tv, GtkTreePath *path, GtkTreeViewColumn *col, gpointer data) {
@@ -4248,11 +4555,10 @@ static void open_broot_search_dialog(void) {
     }
 
     BrootSearchCtx *ctx = g_new0(BrootSearchCtx, 1);
+    ctx->ref_count = 1;
     ctx->root_dir = search_root;
     ctx->include_hidden = app.show_hidden;
-    ctx->cancellable = g_cancellable_new();
     pthread_mutex_init(&ctx->lock, NULL);
-    ctx->indexed_items = g_ptr_array_new_with_free_func(free_broot_index_item);
 
     char *title = g_strdup_printf("Fuzzy Search (Broot) — %s", is_in_trash() ? "Trash" : search_root);
     ctx->dialog = gtk_dialog_new();
@@ -4320,29 +4626,28 @@ static void open_broot_search_dialog(void) {
     g_signal_connect(ctx->tree_view, "row-activated", G_CALLBACK(on_broot_row_activated), ctx);
     g_signal_connect(ctx->dialog, "key-press-event", G_CALLBACK(on_broot_key_press), ctx);
 
-    ctx->worker = g_thread_new("broot-indexer", broot_indexer_worker, ctx);
-    ctx->update_timer_id = g_timeout_add(120, broot_timer_tick, ctx);
+    broot_start_indexing(ctx);
 
     gtk_widget_show_all(ctx->dialog);
     gtk_widget_grab_focus(ctx->entry);
     gtk_dialog_run(GTK_DIALOG(ctx->dialog));
 
     ctx->closed = TRUE;
+    if (ctx->debounce_id > 0) {
+        g_source_remove(ctx->debounce_id);
+        ctx->debounce_id = 0;
+    }
     if (ctx->update_timer_id > 0) {
         g_source_remove(ctx->update_timer_id);
         ctx->update_timer_id = 0;
     }
-    g_cancellable_cancel(ctx->cancellable);
-    if (ctx->worker) {
-        g_thread_join(ctx->worker);
-        ctx->worker = NULL;
-    }
+    pthread_mutex_lock(&ctx->lock);
+    if (ctx->index_cancel) g_cancellable_cancel(ctx->index_cancel);
+    if (ctx->search_cancel) g_cancellable_cancel(ctx->search_cancel);
+    pthread_mutex_unlock(&ctx->lock);
+
     gtk_widget_destroy(ctx->dialog);
-    g_object_unref(ctx->cancellable);
-    g_ptr_array_free(ctx->indexed_items, TRUE);
-    pthread_mutex_destroy(&ctx->lock);
-    g_free(ctx->root_dir);
-    g_free(ctx);
+    broot_ctx_unref(ctx);
 }
 
 enum {
@@ -4361,6 +4666,7 @@ typedef struct {
 } RgResultItem;
 
 typedef struct {
+    gint ref_count;
     GtkWidget *dialog;
     GtkWidget *entry;
     GtkWidget *case_chk;
@@ -4375,7 +4681,6 @@ typedef struct {
     guint search_gen;
 
     GCancellable *cancellable;
-    GThread *worker;
     GPid rg_pid;
     pthread_mutex_t lock;
     gboolean closed;
@@ -4386,7 +4691,9 @@ typedef struct {
     guint gen;
     GPtrArray *items;
     char *error_msg;
-    gboolean done;
+    gboolean is_first_batch;
+    gboolean is_final;
+    guint total_so_far;
 } RgBatchUpdate;
 
 static void free_rg_result_item(gpointer data) {
@@ -4397,6 +4704,21 @@ static void free_rg_result_item(gpointer data) {
     g_free(it->match_markup);
     g_free(it->full_path);
     g_free(it);
+}
+
+static RgSearchCtx *rg_ctx_ref(RgSearchCtx *ctx) {
+    if (ctx) g_atomic_int_inc(&ctx->ref_count);
+    return ctx;
+}
+
+static void rg_ctx_unref(RgSearchCtx *ctx) {
+    if (!ctx) return;
+    if (g_atomic_int_dec_and_test(&ctx->ref_count)) {
+        if (ctx->cancellable) g_object_unref(ctx->cancellable);
+        pthread_mutex_destroy(&ctx->lock);
+        g_free(ctx->root_dir);
+        g_free(ctx);
+    }
 }
 
 static char *highlight_rg_line(const char *line_text, const char *query, gboolean case_sensitive, gboolean is_regex) {
@@ -4441,8 +4763,10 @@ static gboolean apply_rg_results_idle(gpointer data) {
     RgBatchUpdate *upd = data;
     RgSearchCtx *ctx = upd->ctx;
 
-    if (!ctx->closed && upd->gen == ctx->search_gen && ctx->store) {
-        gtk_list_store_clear(ctx->store);
+    if (!ctx->closed && upd->gen == ctx->search_gen && ctx->store && GTK_IS_LIST_STORE(ctx->store)) {
+        if (upd->is_first_batch) {
+            gtk_list_store_clear(ctx->store);
+        }
 
         if (upd->error_msg) {
             gtk_label_set_text(GTK_LABEL(ctx->status_lbl), upd->error_msg);
@@ -4451,32 +4775,39 @@ static gboolean apply_rg_results_idle(gpointer data) {
             for (guint i = 0; i < count; i++) {
                 RgResultItem *it = g_ptr_array_index(upd->items, i);
                 GtkTreeIter iter;
-                gtk_list_store_append(ctx->store, &iter);
-                gtk_list_store_set(ctx->store, &iter,
-                                   RG_COL_FILE, it->rel_file,
-                                   RG_COL_LINE, it->line_str,
-                                   RG_COL_MATCH_MARKUP, it->match_markup,
-                                   RG_COL_FULL_PATH, it->full_path,
-                                   -1);
+                gtk_list_store_insert_with_values(ctx->store, &iter, -1,
+                                                  RG_COL_FILE, it->rel_file,
+                                                  RG_COL_LINE, it->line_str,
+                                                  RG_COL_MATCH_MARKUP, it->match_markup,
+                                                  RG_COL_FULL_PATH, it->full_path,
+                                                  -1);
             }
 
-            GtkTreeIter first;
-            if (gtk_tree_model_get_iter_first(GTK_TREE_MODEL(ctx->store), &first)) {
-                GtkTreePath *p = gtk_tree_model_get_path(GTK_TREE_MODEL(ctx->store), &first);
-                GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
-                gtk_tree_selection_select_path(sel, p);
-                gtk_tree_view_set_cursor(GTK_TREE_VIEW(ctx->tree_view), p, NULL, FALSE);
-                gtk_tree_path_free(p);
+            if (upd->is_first_batch && count > 0) {
+                GtkTreeIter first;
+                if (gtk_tree_model_get_iter_first(GTK_TREE_MODEL(ctx->store), &first)) {
+                    GtkTreePath *p = gtk_tree_model_get_path(GTK_TREE_MODEL(ctx->store), &first);
+                    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
+                    gtk_tree_selection_select_path(sel, p);
+                    gtk_tree_view_set_cursor(GTK_TREE_VIEW(ctx->tree_view), p, NULL, FALSE);
+                    gtk_tree_path_free(p);
+                }
             }
 
             char buf[128];
-            snprintf(buf, sizeof(buf), "Matches: %u%s", count, count >= 1500 ? " (limit reached)" : "");
+            if (upd->is_final) {
+                snprintf(buf, sizeof(buf), "Matches: %u%s", upd->total_so_far,
+                         upd->total_so_far >= 1500 ? " (limit reached)" : "");
+            } else {
+                snprintf(buf, sizeof(buf), "Searching... (%u matches)", upd->total_so_far);
+            }
             gtk_label_set_text(GTK_LABEL(ctx->status_lbl), buf);
         }
     }
 
     if (upd->items) g_ptr_array_free(upd->items, TRUE);
     g_free(upd->error_msg);
+    rg_ctx_unref(ctx);
     g_free(upd);
     return G_SOURCE_REMOVE;
 }
@@ -4485,6 +4816,7 @@ typedef struct {
     RgSearchCtx *ctx;
     guint gen;
     char *query;
+    char *root_dir;
     gboolean case_sensitive;
     gboolean is_regex;
     gboolean include_hidden;
@@ -4517,23 +4849,26 @@ static gpointer rg_worker_thread(gpointer data) {
     gint out_fd = -1;
     GError *err = NULL;
 
-    if (!g_spawn_async_with_pipes(ctx->root_dir, argv, NULL,
+    if (!g_spawn_async_with_pipes(args->root_dir, argv, NULL,
                                   G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD,
                                   NULL, NULL, &pid, NULL, &out_fd, NULL, &err)) {
         RgBatchUpdate *upd = g_new0(RgBatchUpdate, 1);
-        upd->ctx = ctx;
+        upd->ctx = rg_ctx_ref(ctx);
         upd->gen = args->gen;
+        upd->is_first_batch = TRUE;
+        upd->is_final = TRUE;
         if (err && g_error_matches(err, G_SPAWN_ERROR, G_SPAWN_ERROR_NOENT)) {
             upd->error_msg = g_strdup("ripgrep (rg) is not installed or not found in PATH");
         } else {
             upd->error_msg = g_strdup_printf("rg error: %s", err ? err->message : "unknown");
         }
-        upd->done = TRUE;
         if (err) g_error_free(err);
         g_strfreev(argv);
         g_idle_add(apply_rg_results_idle, upd);
         g_object_unref(args->cancel);
+        rg_ctx_unref(ctx);
         g_free(args->query);
+        g_free(args->root_dir);
         g_free(args);
         return NULL;
     }
@@ -4541,10 +4876,18 @@ static gpointer rg_worker_thread(gpointer data) {
     g_strfreev(argv);
 
     pthread_mutex_lock(&ctx->lock);
-    ctx->rg_pid = pid;
+    if (g_cancellable_is_cancelled(args->cancel) || ctx->closed || args->gen != ctx->search_gen) {
+        kill(pid, SIGTERM);
+    } else {
+        ctx->rg_pid = pid;
+    }
     pthread_mutex_unlock(&ctx->lock);
 
-    GPtrArray *results = g_ptr_array_new_with_free_func(free_rg_result_item);
+    GPtrArray *batch = g_ptr_array_new_with_free_func(free_rg_result_item);
+    guint total_count = 0;
+    gboolean first_batch = TRUE;
+    gint64 last_flush = g_get_monotonic_time();
+
     FILE *fp = fdopen(out_fd, "r");
     if (fp) {
         char *line = NULL;
@@ -4552,7 +4895,7 @@ static gpointer rg_worker_thread(gpointer data) {
         ssize_t nread;
         while ((nread = getline(&line, &cap, fp)) > 0) {
             if (g_cancellable_is_cancelled(args->cancel)) break;
-            if (results->len >= 1500) break;
+            if (total_count >= 1500) break;
 
             if (line[nread - 1] == '\n') {
                 line[nread - 1] = '\0';
@@ -4575,8 +4918,25 @@ static gpointer rg_worker_thread(gpointer data) {
             it->rel_file = g_strdup(rel_file);
             it->line_str = g_strdup(line_num);
             it->match_markup = highlight_rg_line(match_text, args->query, args->case_sensitive, args->is_regex);
-            it->full_path = g_build_filename(ctx->root_dir, rel_file, NULL);
-            g_ptr_array_add(results, it);
+            it->full_path = g_build_filename(args->root_dir, rel_file, NULL);
+            g_ptr_array_add(batch, it);
+            total_count++;
+
+            gint64 now = g_get_monotonic_time();
+            if (batch->len >= 100 || (now - last_flush) >= 80000) {
+                RgBatchUpdate *upd = g_new0(RgBatchUpdate, 1);
+                upd->ctx = rg_ctx_ref(ctx);
+                upd->gen = args->gen;
+                upd->items = batch;
+                upd->is_first_batch = first_batch;
+                upd->is_final = FALSE;
+                upd->total_so_far = total_count;
+                g_idle_add(apply_rg_results_idle, upd);
+
+                batch = g_ptr_array_new_with_free_func(free_rg_result_item);
+                first_batch = FALSE;
+                last_flush = now;
+            }
         }
         free(line);
         fclose(fp);
@@ -4588,44 +4948,46 @@ static gpointer rg_worker_thread(gpointer data) {
     if (ctx->rg_pid == pid) ctx->rg_pid = 0;
     pthread_mutex_unlock(&ctx->lock);
 
+    if (g_cancellable_is_cancelled(args->cancel) || total_count >= 1500) {
+        kill(pid, SIGTERM);
+    }
     int status = 0;
     waitpid(pid, &status, 0);
     g_spawn_close_pid(pid);
 
     if (!g_cancellable_is_cancelled(args->cancel)) {
         RgBatchUpdate *upd = g_new0(RgBatchUpdate, 1);
-        upd->ctx = ctx;
+        upd->ctx = rg_ctx_ref(ctx);
         upd->gen = args->gen;
-        upd->items = results;
-        upd->done = TRUE;
+        upd->items = batch;
+        upd->is_first_batch = first_batch;
+        upd->is_final = TRUE;
+        upd->total_so_far = total_count;
         g_idle_add(apply_rg_results_idle, upd);
     } else {
-        g_ptr_array_free(results, TRUE);
+        g_ptr_array_free(batch, TRUE);
     }
 
     g_object_unref(args->cancel);
+    rg_ctx_unref(ctx);
     g_free(args->query);
+    g_free(args->root_dir);
     g_free(args);
     return NULL;
 }
 
 static void rg_cancel_active(RgSearchCtx *ctx) {
+    pthread_mutex_lock(&ctx->lock);
     if (ctx->cancellable) {
         g_cancellable_cancel(ctx->cancellable);
-        pthread_mutex_lock(&ctx->lock);
-        if (ctx->rg_pid > 0) {
-            kill(ctx->rg_pid, SIGTERM);
-        }
-        pthread_mutex_unlock(&ctx->lock);
-    }
-    if (ctx->worker) {
-        g_thread_join(ctx->worker);
-        ctx->worker = NULL;
-    }
-    if (ctx->cancellable) {
         g_object_unref(ctx->cancellable);
         ctx->cancellable = NULL;
     }
+    if (ctx->rg_pid > 0) {
+        kill(ctx->rg_pid, SIGTERM);
+        ctx->rg_pid = 0;
+    }
+    pthread_mutex_unlock(&ctx->lock);
 }
 
 static void rg_trigger_search(RgSearchCtx *ctx) {
@@ -4641,18 +5003,24 @@ static void rg_trigger_search(RgSearchCtx *ctx) {
     }
 
     gtk_label_set_text(GTK_LABEL(ctx->status_lbl), "Searching...");
+
+    pthread_mutex_lock(&ctx->lock);
     ctx->cancellable = g_cancellable_new();
+    GCancellable *cancel = g_object_ref(ctx->cancellable);
+    pthread_mutex_unlock(&ctx->lock);
 
     RgWorkerArgs *args = g_new0(RgWorkerArgs, 1);
-    args->ctx = ctx;
+    args->ctx = rg_ctx_ref(ctx);
     args->gen = ctx->search_gen;
     args->query = g_strdup(q);
+    args->root_dir = g_strdup(ctx->root_dir);
     args->case_sensitive = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ctx->case_chk));
     args->is_regex = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ctx->regex_chk));
     args->include_hidden = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ctx->hidden_chk));
-    args->cancel = g_object_ref(ctx->cancellable);
+    args->cancel = cancel;
 
-    ctx->worker = g_thread_new("rg-search", rg_worker_thread, args);
+    GThread *t = g_thread_new("rg-search", rg_worker_thread, args);
+    if (t) g_thread_unref(t);
 }
 
 static gboolean rg_debounce_cb(gpointer data) {
@@ -4669,7 +5037,7 @@ static void on_rg_entry_changed(GtkEditable *editable, gpointer data) {
         g_source_remove(ctx->debounce_id);
         ctx->debounce_id = 0;
     }
-    ctx->debounce_id = g_timeout_add(200, rg_debounce_cb, ctx);
+    ctx->debounce_id = g_timeout_add(150, rg_debounce_cb, ctx);
 }
 
 static void on_rg_option_toggled(GtkToggleButton *btn, gpointer data) {
@@ -4766,6 +5134,7 @@ static void open_ripgrep_search_dialog(void) {
     }
 
     RgSearchCtx *ctx = g_new0(RgSearchCtx, 1);
+    ctx->ref_count = 1;
     ctx->root_dir = search_root;
     pthread_mutex_init(&ctx->lock, NULL);
 
@@ -4851,9 +5220,7 @@ static void open_ripgrep_search_dialog(void) {
     }
     rg_cancel_active(ctx);
     gtk_widget_destroy(ctx->dialog);
-    pthread_mutex_destroy(&ctx->lock);
-    g_free(ctx->root_dir);
-    g_free(ctx);
+    rg_ctx_unref(ctx);
 }
 
 typedef struct DuaNode {
