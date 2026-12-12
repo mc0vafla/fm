@@ -105,11 +105,13 @@ typedef struct {
 typedef struct {
     char *full_path;
     int icon_size;
+    int row_idx;
     guint gen_id;
 } ThumbnailTask;
 
 typedef struct {
     char *name;
+    char *sort_key;
     char *full_path;
     char *orig_path;
     char *deletion_date;
@@ -164,10 +166,13 @@ typedef struct {
     char *cached_free_space_str;
 
     GHashTable *entry_map;
-    GHashTable *row_ref_map;
+    GHashTable *row_idx_map;
     GHashTable *thumb_queued_set;
+    GMutex pixbuf_mutex;
     GAsyncQueue *thumb_result_queue;
     gint thumb_flush_scheduled;
+    int viewport_start;
+    int viewport_end;
     guint scroll_thumb_debounce_id;
     guint zoom_debounce_id;
     gint active_ffmpeg_count;
@@ -586,31 +591,45 @@ typedef struct {
     guint64 total_items;
 } StatusDirSizeTask;
 
-static void status_scan_dir_fast(const char *path, GCancellable *cancel, guint64 *out_size, guint64 *out_items) {
-    if (g_cancellable_is_cancelled(cancel)) return;
-    DIR *dir = opendir(path);
-    if (!dir) return;
-    int dfd = dirfd(dir);
+static void status_scan_dir_fast(const char *root_path, GCancellable *cancel, guint64 *out_size, guint64 *out_items) {
+    if (!root_path || g_cancellable_is_cancelled(cancel)) return;
 
-    struct dirent *ent;
-    while ((ent = readdir(dir)) != NULL) {
-        if (g_cancellable_is_cancelled(cancel)) break;
-        const char *name = ent->d_name;
-        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+    GPtrArray *stack = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(stack, g_strdup(root_path));
 
-        struct stat st;
-        if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-            (*out_items)++;
-            if (S_ISDIR(st.st_mode)) {
-                char *child = g_build_filename(path, name, NULL);
-                status_scan_dir_fast(child, cancel, out_size, out_items);
-                g_free(child);
-            } else if (S_ISREG(st.st_mode)) {
-                *out_size += (guint64)st.st_size;
+    while (stack->len > 0 && !g_cancellable_is_cancelled(cancel)) {
+        char *cur_dir = g_strdup((const char *)g_ptr_array_index(stack, stack->len - 1));
+        g_ptr_array_set_size(stack, stack->len - 1);
+
+        DIR *dir = opendir(cur_dir);
+        if (dir) {
+            int dfd = dirfd(dir);
+            struct dirent *ent;
+            while ((ent = readdir(dir)) != NULL) {
+                if (g_cancellable_is_cancelled(cancel)) break;
+                const char *name = ent->d_name;
+                if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+
+                struct stat st;
+                if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                    (*out_items)++;
+                    if (S_ISDIR(st.st_mode)) {
+                        if (*out_items < 50000) {
+                            g_ptr_array_add(stack, g_build_filename(cur_dir, name, NULL));
+                        }
+                    } else if (S_ISREG(st.st_mode)) {
+                        *out_size += (guint64)st.st_size;
+                    }
+                }
+                if (*out_items >= 50000) break;
             }
+            closedir(dir);
         }
+        g_free(cur_dir);
+        if (*out_items >= 50000) break;
     }
-    closedir(dir);
+
+    g_ptr_array_free(stack, TRUE);
 }
 
 static gboolean apply_status_dir_size_idle(gpointer data) {
@@ -855,6 +874,7 @@ static void free_dir_entry_item(gpointer data) {
     DirEntryItem *item = data;
     if (!item) return;
     g_free(item->name);
+    g_free(item->sort_key);
     g_free(item->full_path);
     g_free(item->orig_path);
     g_free(item->deletion_date);
@@ -943,12 +963,14 @@ static int compare_filtered_entries(gconstpointer a, gconstpointer b) {
 }
 
 static void select_path_in_current_view(const char *select_full_path) {
-    if (!select_full_path || !app.list_store || !app.row_ref_map) return;
+    if (!select_full_path || !app.list_store || !app.row_idx_map) return;
 
-    GtkTreeRowReference *ref = g_hash_table_lookup(app.row_ref_map, select_full_path);
-    if (!ref || !gtk_tree_row_reference_valid(ref)) return;
+    gpointer val = g_hash_table_lookup(app.row_idx_map, select_full_path);
+    if (!val) return;
+    int row_idx = GPOINTER_TO_INT(val) - 1;
+    if (row_idx < 0) return;
 
-    GtkTreePath *tpath = gtk_tree_row_reference_get_path(ref);
+    GtkTreePath *tpath = gtk_tree_path_new_from_indices(row_idx, -1);
     if (!tpath) return;
 
     if (app.view_mode == VIEW_MODE_LIST && app.tree_view && GTK_IS_TREE_VIEW(app.tree_view)) {
@@ -1006,83 +1028,61 @@ static void schedule_visible_thumbnails(void) {
     if (start_p) gtk_tree_path_free(start_p);
     if (end_p) gtk_tree_path_free(end_p);
 
-    int buf_start = (start_idx > 30) ? (start_idx - 30) : 0;
-    int buf_end = (end_idx + 50 < total) ? (end_idx + 50) : (total - 1);
-
+    if (start_idx < 0) start_idx = 0;
+    if (end_idx < start_idx) end_idx = start_idx;
+    if (end_idx >= total) end_idx = total - 1;
     int list_icon_size = 22;
     int active_size = (app.view_mode == VIEW_MODE_ICONS) ? app.icon_size : list_icon_size;
 
     pthread_mutex_lock(&app.state_mutex);
     guint gen = app.generation_id;
+    app.viewport_start = 0;
+    app.viewport_end = total - 1;
     pthread_mutex_unlock(&app.state_mutex);
 
     if (!app.thumb_queued_set) {
         app.thumb_queued_set = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     }
 
-    if (total > 1500) {
-        int keep_start = (start_idx > 250) ? (start_idx - 250) : 0;
-        int keep_end = (end_idx + 250 < total) ? (end_idx + 250) : (total - 1);
-        GHashTableIter hiter;
-        gpointer hkey, hval;
-        GPtrArray *to_evict = NULL;
-        g_hash_table_iter_init(&hiter, app.thumb_queued_set);
-        while (g_hash_table_iter_next(&hiter, &hkey, &hval)) {
-            int row_idx = GPOINTER_TO_INT(hval) - 1;
-            if (row_idx < keep_start || row_idx > keep_end) {
-                if (!to_evict) to_evict = g_ptr_array_new();
-                g_ptr_array_add(to_evict, g_strdup((const char *)hkey));
-            }
-        }
-        if (to_evict) {
-            for (guint i = 0; i < to_evict->len; i++) {
-                const char *fpath = g_ptr_array_index(to_evict, i);
-                g_hash_table_remove(app.thumb_queued_set, fpath);
-                if (app.row_ref_map) {
-                    GtkTreeRowReference *rref = g_hash_table_lookup(app.row_ref_map, fpath);
-                    if (rref && gtk_tree_row_reference_valid(rref)) {
-                        GtkTreePath *tp = gtk_tree_row_reference_get_path(rref);
-                        GtkTreeIter it;
-                        if (tp && gtk_tree_model_get_iter(model, &it, tp)) {
-                            char *name = NULL;
-                            gboolean is_dir = FALSE;
-                            gtk_tree_model_get(model, &it, COL_NAME, &name, COL_IS_DIR, &is_dir, -1);
-                            GdkPixbuf *def_pix = get_cached_icon_by_ext(is_dir, name, active_size);
-                            gtk_list_store_set(app.list_store, &it, COL_PIXBUF, def_pix, -1);
-                            if (def_pix) g_object_unref(def_pix);
-                            g_free(name);
-                        }
-                        if (tp) gtk_tree_path_free(tp);
-                    }
-                }
-                g_free((gpointer)fpath);
-            }
-            g_ptr_array_free(to_evict, TRUE);
-        }
+    if ((int)g_hash_table_size(app.thumb_queued_set) >= total) {
+        return;
     }
 
-    GtkTreeIter iter;
-    GtkTreePath *cur_p = gtk_tree_path_new_from_indices(buf_start, -1);
-    gboolean valid = gtk_tree_model_get_iter(model, &iter, cur_p);
-    gtk_tree_path_free(cur_p);
+    /* Pass 1: visible items first; Pass 2 & 3: rest of the folder */
+    int ranges[3][2] = {
+        { start_idx, end_idx },
+        { end_idx + 1, total - 1 },
+        { 0, start_idx - 1 }
+    };
+    for (int r = 0; r < 3; r++) {
+        int r_start = ranges[r][0];
+        int r_end = ranges[r][1];
+        if (r_start > r_end) continue;
 
-    for (int idx = buf_start; valid && idx <= buf_end; idx++) {
-        gboolean is_dir = FALSE;
-        char *full_path = NULL;
-        gtk_tree_model_get(model, &iter, COL_IS_DIR, &is_dir, COL_FULL_PATH, &full_path, -1);
+        GtkTreeIter iter;
+        GtkTreePath *cur_p = gtk_tree_path_new_from_indices(r_start, -1);
+        gboolean valid = gtk_tree_model_get_iter(model, &iter, cur_p);
+        gtk_tree_path_free(cur_p);
 
-        if (full_path && !is_dir && !g_str_has_prefix(full_path, "trash:///")) {
-            if (!g_hash_table_contains(app.thumb_queued_set, full_path)) {
-                g_hash_table_insert(app.thumb_queued_set, g_strdup(full_path), GINT_TO_POINTER(idx + 1));
-                ThumbnailTask *task = g_new0(ThumbnailTask, 1);
-                task->full_path = g_strdup(full_path);
-                task->icon_size = active_size;
-                task->gen_id = gen;
-                g_thread_pool_push(app.thread_pool, task, NULL);
+        for (int idx = r_start; valid && idx <= r_end; idx++) {
+            gboolean is_dir = FALSE;
+            char *full_path = NULL;
+            gtk_tree_model_get(model, &iter, COL_IS_DIR, &is_dir, COL_FULL_PATH, &full_path, -1);
+
+            if (full_path && !is_dir && !g_str_has_prefix(full_path, "trash:///")) {
+                if (!g_hash_table_contains(app.thumb_queued_set, full_path)) {
+                    g_hash_table_insert(app.thumb_queued_set, g_strdup(full_path), GINT_TO_POINTER(idx + 1));
+                    ThumbnailTask *task = g_new0(ThumbnailTask, 1);
+                    task->full_path = g_strdup(full_path);
+                    task->icon_size = active_size;
+                    task->row_idx = idx;
+                    task->gen_id = gen;
+                    g_thread_pool_push(app.thread_pool, task, NULL);
+                }
             }
+            g_free(full_path);
+            valid = gtk_tree_model_iter_next(model, &iter);
         }
-        g_free(full_path);
-        valid = gtk_tree_model_iter_next(model, &iter);
     }
 }
 
@@ -1098,10 +1098,11 @@ static void populate_view_from_entries(void) {
         app.scroll_thumb_debounce_id = 0;
     }
 
-    if (app.row_ref_map) {
-        g_hash_table_destroy(app.row_ref_map);
+    if (app.row_idx_map) {
+        g_hash_table_remove_all(app.row_idx_map);
+    } else {
+        app.row_idx_map = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     }
-    app.row_ref_map = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)gtk_tree_row_reference_free);
 
     if (app.thumb_queued_set) {
         g_hash_table_remove_all(app.thumb_queued_set);
@@ -1157,9 +1158,11 @@ static void populate_view_from_entries(void) {
 
         GdkPixbuf *pix = get_cached_icon_by_ext(it->is_dir, it->name, active_size);
         char *sz_str = format_size(it->size, it->is_dir);
+        char *safe_utf8 = g_filename_display_name(it->name ? it->name : "");
         char *disp_markup = filtering
-            ? build_highlighted_markup(it->name, fe->match_pos, fe->match_count)
-            : g_markup_escape_text(it->name, -1);
+            ? build_highlighted_markup(safe_utf8, fe->match_pos, fe->match_count)
+            : g_markup_escape_text(safe_utf8, -1);
+        g_free(safe_utf8);
 
         GtkTreeIter iter;
         gtk_list_store_insert_with_values(app.list_store, &iter, -1,
@@ -1171,14 +1174,9 @@ static void populate_view_from_entries(void) {
                                           COL_FULL_PATH, it->full_path,
                                           -1);
 
-        GtkTreePath *tpath = gtk_tree_path_new_from_indices(row_idx, -1);
-        GtkTreeRowReference *rref = gtk_tree_row_reference_new(model, tpath);
-        if (rref && it->full_path) {
-            g_hash_table_insert(app.row_ref_map, g_strdup(it->full_path), rref);
-        } else if (rref) {
-            gtk_tree_row_reference_free(rref);
+        if (it->full_path) {
+            g_hash_table_insert(app.row_idx_map, g_strdup(it->full_path), GINT_TO_POINTER(row_idx + 1));
         }
-        gtk_tree_path_free(tpath);
 
         if (pix) g_object_unref(pix);
         g_free(sz_str);
@@ -1187,11 +1185,14 @@ static void populate_view_from_entries(void) {
 
     g_list_free_full(filtered, g_free);
 
-    if (app.tree_view && GTK_IS_TREE_VIEW(app.tree_view)) {
-        gtk_tree_view_set_model(GTK_TREE_VIEW(app.tree_view), model);
-    }
-    if (app.icon_view && GTK_IS_ICON_VIEW(app.icon_view)) {
-        gtk_icon_view_set_model(GTK_ICON_VIEW(app.icon_view), model);
+    if (app.view_mode == VIEW_MODE_LIST) {
+        if (app.tree_view && GTK_IS_TREE_VIEW(app.tree_view)) {
+            gtk_tree_view_set_model(GTK_TREE_VIEW(app.tree_view), model);
+        }
+    } else {
+        if (app.icon_view && GTK_IS_ICON_VIEW(app.icon_view)) {
+            gtk_icon_view_set_model(GTK_ICON_VIEW(app.icon_view), model);
+        }
     }
 
     if (filtering) {
@@ -1239,18 +1240,21 @@ static int compare_dir_entries_with_mode(gconstpointer a, gconstpointer b, gpoin
         return ea->is_dir ? -1 : 1;
     }
 
+    int cmp = (ea->sort_key && eb->sort_key)
+        ? strcmp(ea->sort_key, eb->sort_key)
+        : g_utf8_collate(ea->name, eb->name);
     switch (mode) {
         case SORT_NAME_DESC:
-            return g_utf8_collate(eb->name, ea->name);
+            return -cmp;
         case SORT_SIZE:
             if (ea->size != eb->size) return (ea->size > eb->size) ? -1 : 1;
-            return g_utf8_collate(ea->name, eb->name);
+            return cmp;
         case SORT_TIME:
             if (ea->mtime != eb->mtime) return (ea->mtime > eb->mtime) ? -1 : 1;
-            return g_utf8_collate(ea->name, eb->name);
+            return cmp;
         case SORT_NAME_ASC:
         default:
-            return g_utf8_collate(ea->name, eb->name);
+            return cmp;
     }
 }
 
@@ -1294,6 +1298,7 @@ static gboolean apply_dir_load_idle(gpointer data) {
                 }
             }
 
+            setup_dir_monitor(task->target_dir);
             populate_view_from_entries();
 
             if (app.pending_select_path) {
@@ -1418,12 +1423,19 @@ static gpointer dir_load_worker_thread(gpointer data) {
                 goffset sz = 0;
                 gint64 mtime = 0;
                 if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                    if (S_ISLNK(st.st_mode)) {
+                        struct stat tst;
+                        if (fstatat(dfd, name, &tst, 0) == 0) {
+                            st = tst;
+                        }
+                    }
                     is_dir = S_ISDIR(st.st_mode);
                     sz = st.st_size;
                     mtime = st.st_mtime;
                 }
                 DirEntryItem *it = g_new0(DirEntryItem, 1);
                 it->name = g_strdup(name);
+                it->sort_key = g_utf8_collate_key_for_filename(name, -1);
                 it->full_path = g_build_filename(task->target_dir, name, NULL);
                 it->size = sz;
                 it->mtime = mtime;
@@ -1447,6 +1459,7 @@ static void refresh_dir(void) {
     if (app.is_quitting || !app.current_dir || !app.list_store) return;
 
     cancel_dir_load();
+    setup_dir_monitor(NULL);
     app.dir_load_cancellable = g_cancellable_new();
 
     set_status("Loading: %s...", app.current_dir);
@@ -1508,7 +1521,6 @@ static void navigate_to(const char *path, gboolean record_history) {
         gtk_entry_set_text(GTK_ENTRY(app.path_entry), app.current_dir);
     }
 
-    setup_dir_monitor(app.current_dir);
     refresh_dir();
 }
 
@@ -1757,7 +1769,9 @@ static GdkPixbuf *get_cached_icon_by_ext(gboolean is_dir, const char *name, int 
         } else if (ext) {
             if (g_ascii_strcasecmp(ext, ".png") == 0 || g_ascii_strcasecmp(ext, ".jpg") == 0 ||
                 g_ascii_strcasecmp(ext, ".jpeg") == 0 || g_ascii_strcasecmp(ext, ".gif") == 0 ||
-                g_ascii_strcasecmp(ext, ".webp") == 0 || g_ascii_strcasecmp(ext, ".bmp") == 0) {
+                g_ascii_strcasecmp(ext, ".webp") == 0 || g_ascii_strcasecmp(ext, ".bmp") == 0 ||
+                g_ascii_strcasecmp(ext, ".svg") == 0 || g_ascii_strcasecmp(ext, ".ico") == 0 ||
+                g_ascii_strcasecmp(ext, ".tiff") == 0 || g_ascii_strcasecmp(ext, ".tif") == 0) {
                 icn = "image-x-generic";
             } else if (g_ascii_strcasecmp(ext, ".mp3") == 0 || g_ascii_strcasecmp(ext, ".flac") == 0 || g_ascii_strcasecmp(ext, ".wav") == 0) {
                 icn = "audio-x-generic";
@@ -1837,10 +1851,15 @@ static GdkPixbuf *get_fast_file_icon(gboolean is_dir, const char *full_path, con
 }
 
 static GdkPixbuf *get_heavy_thumbnail(const char *full_path, int size) {
-    if (!full_path || g_str_has_prefix(full_path, "trash:///") || !g_file_test(full_path, G_FILE_TEST_EXISTS)) return NULL;
+    if (!full_path || g_str_has_prefix(full_path, "trash:///")) return NULL;
     GdkPixbuf *pix = NULL;
-    char *uri = g_filename_to_uri(full_path, NULL, NULL);
-    if (!uri) return NULL;
+    char *resolved_path = realpath(full_path, NULL);
+    const char *cache_target = resolved_path ? resolved_path : full_path;
+    char *uri = g_filename_to_uri(cache_target, NULL, NULL);
+    if (!uri) {
+        free(resolved_path);
+        return NULL;
+    }
 
     GChecksum *checksum = g_checksum_new(G_CHECKSUM_MD5);
     if (!checksum) {
@@ -1860,10 +1879,10 @@ static GdkPixbuf *get_heavy_thumbnail(const char *full_path, int size) {
     char *thumb_path_normal = g_build_filename(g_get_user_cache_dir(), "thumbnails", "normal", hash_filename, NULL);
     char *thumb_path_large = g_build_filename(g_get_user_cache_dir(), "thumbnails", "large", hash_filename, NULL);
 
-    if (thumb_path_large && g_file_test(thumb_path_large, G_FILE_TEST_EXISTS) && size > 128) {
+    if (thumb_path_large && size > 128) {
         pix = gdk_pixbuf_new_from_file_at_scale(thumb_path_large, size, size, TRUE, NULL);
     }
-    if (!pix && thumb_path_normal && g_file_test(thumb_path_normal, G_FILE_TEST_EXISTS)) {
+    if (!pix && thumb_path_normal) {
         pix = gdk_pixbuf_new_from_file_at_scale(thumb_path_normal, size, size, TRUE, NULL);
     }
 
@@ -1884,6 +1903,8 @@ static GdkPixbuf *get_heavy_thumbnail(const char *full_path, int size) {
             g_ascii_strcasecmp(ext, ".tiff") == 0 || g_ascii_strcasecmp(ext, ".tif") == 0
         );
 
+        goffset src_file_size = 0;
+        gboolean is_svg_file = ext && (g_ascii_strcasecmp(ext, ".svg") == 0);
         if (is_mp3 || is_video) {
             if (g_atomic_int_get(&app.active_ffmpeg_count) < 2) {
                 g_atomic_int_inc(&app.active_ffmpeg_count);
@@ -1893,13 +1914,17 @@ static GdkPixbuf *get_heavy_thumbnail(const char *full_path, int size) {
                     char *argv[] = { "ffmpeg", "-y", "-i", (char *)full_path, "-an", "-vcodec", "copy", tmp_img, NULL };
                     if (g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
                                      NULL, NULL, NULL, NULL, &exit_status, NULL) && exit_status == 0) {
+                        g_mutex_lock(&app.pixbuf_mutex);
                         pix = gdk_pixbuf_new_from_file_at_scale(tmp_img, size, size, TRUE, NULL);
+                        g_mutex_unlock(&app.pixbuf_mutex);
                     }
                 } else {
                     char *argv[] = { "ffmpeg", "-y", "-ss", "00:00:02", "-i", (char *)full_path, "-vframes", "1", tmp_img, NULL };
                     if (g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
                                      NULL, NULL, NULL, NULL, &exit_status, NULL) && exit_status == 0) {
+                        g_mutex_lock(&app.pixbuf_mutex);
                         pix = gdk_pixbuf_new_from_file_at_scale(tmp_img, size, size, TRUE, NULL);
+                        g_mutex_unlock(&app.pixbuf_mutex);
                     }
                 }
                 unlink(tmp_img);
@@ -1908,27 +1933,52 @@ static GdkPixbuf *get_heavy_thumbnail(const char *full_path, int size) {
             }
         } else {
             struct stat st;
-            if (lstat(full_path, &st) == 0 && S_ISREG(st.st_mode) &&
-                st.st_size > 0 && st.st_size <= (100LL * 1024 * 1024)) {
-                int iw = 0, ih = 0;
-                if (gdk_pixbuf_get_file_info(full_path, &iw, &ih) != NULL) {
-                    if (iw > 0 && ih > 0 && iw <= 20000 && ih <= 20000 &&
-                        ((guint64)iw * (guint64)ih) <= 100000000ULL) {
+            if (stat(full_path, &st) == 0 && S_ISREG(st.st_mode) &&
+                st.st_size > 0 && st.st_size <= (50LL * 1024 * 1024)) {
+                src_file_size = (goffset)st.st_size;
+                gboolean is_svg = ext && (g_ascii_strcasecmp(ext, ".svg") == 0);
+                gboolean needs_lock = !is_image ||
+                    (ext && (g_ascii_strcasecmp(ext, ".tif") == 0 || g_ascii_strcasecmp(ext, ".tiff") == 0));
+
+                if (is_svg) {
+                    pix = gdk_pixbuf_new_from_file_at_scale(full_path, size, size, TRUE, NULL);
+                } else if (needs_lock) {
+                    int iw = 0, ih = 0;
+                    g_mutex_lock(&app.pixbuf_mutex);
+                    if (gdk_pixbuf_get_file_info(full_path, &iw, &ih) != NULL) {
+                        if (iw > 0 && ih > 0 && iw <= 16000 && ih <= 16000 &&
+                            ((guint64)iw * (guint64)ih) <= 80000000ULL) {
+                            pix = gdk_pixbuf_new_from_file_at_scale(full_path, size, size, TRUE, NULL);
+                        }
+                    } else if (is_image) {
                         pix = gdk_pixbuf_new_from_file_at_scale(full_path, size, size, TRUE, NULL);
                     }
-                } else if (is_image) {
-                    pix = gdk_pixbuf_new_from_file_at_scale(full_path, size, size, TRUE, NULL);
+                    g_mutex_unlock(&app.pixbuf_mutex);
+                } else {
+                    int iw = 0, ih = 0;
+                    if (gdk_pixbuf_get_file_info(full_path, &iw, &ih) != NULL) {
+                        if (iw > 0 && ih > 0 && iw <= 16000 && ih <= 16000 &&
+                            ((guint64)iw * (guint64)ih) <= 80000000ULL) {
+                            pix = gdk_pixbuf_new_from_file_at_scale(full_path, size, size, TRUE, NULL);
+                        }
+                    } else if (is_image) {
+                        pix = gdk_pixbuf_new_from_file_at_scale(full_path, size, size, TRUE, NULL);
+                    }
                 }
             }
         }
 
-        if (pix && thumb_path_normal) {
-            char *normal_dir = g_build_filename(g_get_user_cache_dir(), "thumbnails", "normal", NULL);
-            if (normal_dir) {
-                g_mkdir_with_parents(normal_dir, 0755);
-                gdk_pixbuf_save(pix, thumb_path_normal, "png", NULL, NULL);
-                g_free(normal_dir);
+        if (pix && thumb_path_normal && (is_mp3 || is_video || is_svg_file || src_file_size > 65536)) {
+            static gsize dir_init_once = 0;
+            if (g_once_init_enter(&dir_init_once)) {
+                char *normal_dir = g_build_filename(g_get_user_cache_dir(), "thumbnails", "normal", NULL);
+                if (normal_dir) {
+                    g_mkdir_with_parents(normal_dir, 0755);
+                    g_free(normal_dir);
+                }
+                g_once_init_leave(&dir_init_once, 1);
             }
+            gdk_pixbuf_save(pix, thumb_path_normal, "png", NULL, "compression", "1", NULL);
         }
     }
 
@@ -1937,6 +1987,7 @@ static GdkPixbuf *get_heavy_thumbnail(const char *full_path, int size) {
     if (hash_filename) g_free(hash_filename);
     if (checksum) g_checksum_free(checksum);
     if (uri) g_free(uri);
+    if (resolved_path) free(resolved_path);
 
     return pix;
 }
@@ -1944,6 +1995,7 @@ static GdkPixbuf *get_heavy_thumbnail(const char *full_path, int size) {
 typedef struct {
     char *full_path;
     GdkPixbuf *pixbuf;
+    int row_idx;
     guint gen_id;
 } ThumbnailResult;
 
@@ -1966,33 +2018,38 @@ static gboolean flush_thumbnail_results_idle(gpointer data) {
     pthread_mutex_unlock(&app.state_mutex);
 
     GtkTreeModel *model = app.list_store ? GTK_TREE_MODEL(app.list_store) : NULL;
-    int processed = 0;
+    gint qlen = g_async_queue_length(app.thumb_result_queue);
+    int max_batch = (qlen > 120) ? 250 : 60;
+    int max_pop = max_batch * 2;
+    int updated = 0;
+    int popped = 0;
     ThumbnailResult *res = NULL;
 
-    while (processed < 40 && (res = g_async_queue_try_pop(app.thumb_result_queue)) != NULL) {
-        if (res->gen_id == current_gen && model && app.row_ref_map) {
-            GtkTreeRowReference *rref = g_hash_table_lookup(app.row_ref_map, res->full_path);
-            if (rref && gtk_tree_row_reference_valid(rref)) {
-                GtkTreePath *tp = gtk_tree_row_reference_get_path(rref);
-                GtkTreeIter iter;
-                if (tp && gtk_tree_model_get_iter(model, &iter, tp)) {
-                    gtk_list_store_set(app.list_store, &iter, COL_PIXBUF, res->pixbuf, -1);
-                }
-                if (tp) gtk_tree_path_free(tp);
+    while (updated < max_batch && popped < max_pop && (res = g_async_queue_try_pop(app.thumb_result_queue)) != NULL) {
+        popped++;
+        if (res->gen_id == current_gen && model && app.row_idx_map) {
+            gpointer rval = g_hash_table_lookup(app.row_idx_map, res->full_path);
+            int ridx = rval ? (GPOINTER_TO_INT(rval) - 1) : -1;
+            GtkTreeIter iter;
+            if (ridx >= 0 && gtk_tree_model_iter_nth_child(model, &iter, NULL, ridx)) {
+                gtk_list_store_set(app.list_store, &iter, COL_PIXBUF, res->pixbuf, -1);
+                updated++;
             }
         }
         free_thumbnail_result(res);
-        processed++;
     }
 
-    if (g_async_queue_length(app.thumb_result_queue) > 0 && !app.is_quitting) {
-        return G_SOURCE_CONTINUE;
+    gint rem = g_async_queue_length(app.thumb_result_queue);
+    guint delay_ms = (rem > 120) ? 100 : 20;
+    if (rem > 0 && !app.is_quitting) {
+        g_timeout_add_full(G_PRIORITY_LOW, delay_ms, flush_thumbnail_results_idle, NULL, NULL);
+        return G_SOURCE_REMOVE;
     }
 
     g_atomic_int_set(&app.thumb_flush_scheduled, 0);
     if (g_async_queue_length(app.thumb_result_queue) > 0 && !app.is_quitting) {
         if (g_atomic_int_compare_and_exchange(&app.thumb_flush_scheduled, 0, 1)) {
-            g_idle_add(flush_thumbnail_results_idle, NULL);
+            g_timeout_add_full(G_PRIORITY_LOW, 20, flush_thumbnail_results_idle, NULL, NULL);
         }
     }
     return G_SOURCE_REMOVE;
@@ -2020,10 +2077,11 @@ static void thumbnail_worker_thread(gpointer data, gpointer user_data) {
             ThumbnailResult *res = g_new0(ThumbnailResult, 1);
             res->full_path = g_strdup(task->full_path);
             res->pixbuf = pix;
+            res->row_idx = task->row_idx;
             res->gen_id = task->gen_id;
             g_async_queue_push(app.thumb_result_queue, res);
             if (g_atomic_int_compare_and_exchange(&app.thumb_flush_scheduled, 0, 1)) {
-                g_idle_add(flush_thumbnail_results_idle, NULL);
+                g_idle_add_full(G_PRIORITY_LOW, flush_thumbnail_results_idle, NULL, NULL);
             }
         } else {
             if (pix) g_object_unref(pix);
@@ -3652,7 +3710,7 @@ static void open_file_properties_dialog(const char *path) {
     gtk_box_set_spacing(GTK_BOX(content), 10);
 
     GtkWidget *hbox_top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-    GdkPixbuf *pix = get_fast_file_icon(is_dir, path, display_name, 48);
+    GdkPixbuf *pix = get_cached_icon_by_ext(is_dir, display_name, 48);
     GtkWidget *img = gtk_image_new_from_pixbuf(pix);
     if (pix) g_object_unref(pix);
 
@@ -7255,7 +7313,7 @@ static void on_scroll_value_changed(GtkAdjustment *adj, gpointer data) {
     if (app.scroll_thumb_debounce_id > 0) {
         g_source_remove(app.scroll_thumb_debounce_id);
     }
-    app.scroll_thumb_debounce_id = g_timeout_add(60, scroll_thumb_debounce_cb, NULL);
+    app.scroll_thumb_debounce_id = g_timeout_add(140, scroll_thumb_debounce_cb, NULL);
 }
 
 static void build_ui(void) {
@@ -7431,14 +7489,25 @@ static void build_ui(void) {
 }
 
 int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
     gtk_init(&argc, &argv);
 
     pthread_mutex_init(&app.state_mutex, NULL);
+    g_mutex_init(&app.pixbuf_mutex);
+    g_slist_free(gdk_pixbuf_get_formats());
+    {
+        GdkPixbufLoader *svg_warmup = gdk_pixbuf_loader_new_with_mime_type("image/svg+xml", NULL);
+        if (svg_warmup) {
+            gdk_pixbuf_loader_close(svg_warmup, NULL);
+            g_object_unref(svg_warmup);
+        }
+    }
 
     app.thumb_result_queue = g_async_queue_new_full((GDestroyNotify)free_thumbnail_result);
-    int num_cores = g_get_num_processors();
-    int thread_count = (num_cores > 2) ? (num_cores > 4 ? 4 : num_cores) : 2;
-    app.thread_pool = g_thread_pool_new(thumbnail_worker_thread, NULL, thread_count, FALSE, NULL);
+    guint n_workers = g_get_num_processors();
+    if (n_workers < 4) n_workers = 4;
+    if (n_workers > 8) n_workers = 8;
+    app.thread_pool = g_thread_pool_new(thumbnail_worker_thread, NULL, (gint)n_workers, FALSE, NULL);
 
     GtkSettings *settings = gtk_settings_get_default();
     if (settings) {
@@ -7461,17 +7530,12 @@ int main(int argc, char **argv) {
     }
 
     if (app.thread_pool) {
-        g_thread_pool_free(app.thread_pool, TRUE, TRUE);
+        g_thread_pool_free(app.thread_pool, TRUE, FALSE);
     }
 
-    if (app.thumb_result_queue) {
-        g_async_queue_unref(app.thumb_result_queue);
-        app.thumb_result_queue = NULL;
-    }
-
-    if (app.row_ref_map) {
-        g_hash_table_destroy(app.row_ref_map);
-        app.row_ref_map = NULL;
+    if (app.row_idx_map) {
+        g_hash_table_destroy(app.row_idx_map);
+        app.row_idx_map = NULL;
     }
 
     if (app.thumb_queued_set) {
