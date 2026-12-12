@@ -1048,7 +1048,6 @@ static void schedule_visible_thumbnails(void) {
         return;
     }
 
-    /* Pass 1: visible items first; Pass 2 & 3: rest of the folder */
     int ranges[3][2] = {
         { start_idx, end_idx },
         { end_idx + 1, total - 1 },
