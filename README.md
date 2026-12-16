@@ -3,6 +3,7 @@
 
 ```
 gcc
+glibc
 gtk3
 glib2
 gio2
