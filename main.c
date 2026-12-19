@@ -179,8 +179,11 @@ typedef struct {
 
     GtkWidget *tree_scroll;
     GtkWidget *icon_scroll;
+    GtkWidget *mounts_box;
     GtkWidget *trash_sidebar_icon;
     guint trash_check_gen;
+    guint bookmarks_gen;
+    char *startup_dir;
 
     gboolean is_quitting;
     pthread_mutex_t state_mutex;
@@ -1724,11 +1727,12 @@ static GdkPixbuf *load_safe_icon(const char *icon_name, int size) {
 
     pthread_mutex_lock(&app.state_mutex);
     if (app.icon_cache) {
-        GdkPixbuf *cached = g_hash_table_lookup(app.icon_cache, key_buf);
-        if (cached) {
-            g_object_ref(cached);
+        gpointer orig_key = NULL;
+        gpointer cached = NULL;
+        if (g_hash_table_lookup_extended(app.icon_cache, key_buf, &orig_key, &cached)) {
+            if (cached) g_object_ref(cached);
             pthread_mutex_unlock(&app.state_mutex);
-            return cached;
+            return (GdkPixbuf *)cached;
         }
     }
     pthread_mutex_unlock(&app.state_mutex);
@@ -1743,14 +1747,16 @@ static GdkPixbuf *load_safe_icon(const char *icon_name, int size) {
         pix = NULL;
     }
 
-    if (pix) {
-        pthread_mutex_lock(&app.state_mutex);
-        if (!app.icon_cache) {
-            app.icon_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
-        }
-        g_hash_table_insert(app.icon_cache, g_strdup(key_buf), g_object_ref(pix));
-        pthread_mutex_unlock(&app.state_mutex);
+    pthread_mutex_lock(&app.state_mutex);
+    if (!app.icon_cache) {
+        app.icon_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     }
+    if (pix) {
+        g_hash_table_insert(app.icon_cache, g_strdup(key_buf), g_object_ref(pix));
+    } else {
+        g_hash_table_insert(app.icon_cache, g_strdup(key_buf), NULL);
+    }
+    pthread_mutex_unlock(&app.state_mutex);
     return pix;
 }
 
@@ -6907,10 +6913,31 @@ static void add_sidebar_item(const char *label, const char *path, const char *ic
         g_signal_connect(btn, "drag-data-received", G_CALLBACK(on_bookmark_drag_data_received), ctx);
     }
 
-    gtk_box_pack_start(GTK_BOX(app.bookmarks_box), btn, FALSE, FALSE, 0);
+    if (is_mount && app.mounts_box && GTK_IS_BOX(app.mounts_box)) {
+        gtk_box_pack_start(GTK_BOX(app.mounts_box), btn, FALSE, FALSE, 0);
+    } else {
+        gtk_box_pack_start(GTK_BOX(app.bookmarks_box), btn, FALSE, FALSE, 0);
+    }
 }
 
 static gboolean check_trash_has_items(void) {
+    char *trash_files_dir = get_local_trash_files_dir();
+    DIR *tdir = opendir(trash_files_dir);
+    if (tdir) {
+        gboolean has_items = FALSE;
+        struct dirent *ent;
+        while ((ent = readdir(tdir)) != NULL) {
+            const char *name = ent->d_name;
+            if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+            has_items = TRUE;
+            break;
+        }
+        closedir(tdir);
+        g_free(trash_files_dir);
+        return has_items;
+    }
+    g_free(trash_files_dir);
+
     GFile *trash_root = g_file_new_for_uri("trash:///");
     GFileEnumerator *en = g_file_enumerate_children(
         trash_root, G_FILE_ATTRIBUTE_STANDARD_NAME,
@@ -6925,18 +6952,7 @@ static gboolean check_trash_has_items(void) {
         return has;
     }
     g_object_unref(trash_root);
-
-    char *trash_files_dir = get_local_trash_files_dir();
-    gboolean trash_has_items = FALSE;
-    GDir *tdir = g_dir_open(trash_files_dir, 0, NULL);
-    if (tdir) {
-        if (g_dir_read_name(tdir) != NULL) {
-            trash_has_items = TRUE;
-        }
-        g_dir_close(tdir);
-    }
-    g_free(trash_files_dir);
-    return trash_has_items;
+    return FALSE;
 }
 
 typedef struct {
@@ -6972,8 +6988,94 @@ static void start_async_trash_icon_check(void) {
     if (t) g_thread_unref(t);
 }
 
+typedef struct {
+    char *name;
+    char *path;
+    GMount *mount;
+} MountEntry;
+
+typedef struct {
+    guint gen_id;
+    GList *entries;
+} MountLoadResult;
+
+static void free_mount_entry(gpointer data) {
+    MountEntry *e = data;
+    if (!e) return;
+    g_free(e->name);
+    g_free(e->path);
+    if (e->mount) g_object_unref(e->mount);
+    g_free(e);
+}
+
+static gboolean apply_mounts_idle(gpointer data) {
+    MountLoadResult *res = data;
+    if (!app.is_quitting && res->gen_id == app.bookmarks_gen &&
+        app.mounts_box && GTK_IS_BOX(app.mounts_box)) {
+        GList *children = gtk_container_get_children(GTK_CONTAINER(app.mounts_box));
+        for (GList *l = children; l != NULL; l = l->next) {
+            gtk_widget_destroy(GTK_WIDGET(l->data));
+        }
+        g_list_free(children);
+
+        for (GList *l = res->entries; l != NULL; l = l->next) {
+            MountEntry *e = l->data;
+            add_sidebar_item(e->name, e->path, "drive-removable-media", FALSE, TRUE, e->mount);
+        }
+        gtk_widget_show_all(app.mounts_box);
+    }
+    g_list_free_full(res->entries, free_mount_entry);
+    g_free(res);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer mounts_load_worker(gpointer data) {
+    guint gen_id = GPOINTER_TO_UINT(data);
+    GList *entries = NULL;
+
+    GVolumeMonitor *monitor = g_volume_monitor_get();
+    if (monitor) {
+        GList *mounts = g_volume_monitor_get_mounts(monitor);
+        for (GList *l = mounts; l != NULL; l = l->next) {
+            GMount *mount = G_MOUNT(l->data);
+            GFile *root = g_mount_get_root(mount);
+            char *path = root ? g_file_get_path(root) : NULL;
+            char *name = g_mount_get_name(mount);
+
+            if (path && name) {
+                MountEntry *e = g_new0(MountEntry, 1);
+                e->name = name;
+                e->path = path;
+                e->mount = g_object_ref(mount);
+                entries = g_list_prepend(entries, e);
+            } else {
+                g_free(path);
+                g_free(name);
+            }
+
+            if (root) g_object_unref(root);
+            g_object_unref(mount);
+        }
+        g_list_free(mounts);
+        g_object_unref(monitor);
+    }
+
+    MountLoadResult *res = g_new0(MountLoadResult, 1);
+    res->gen_id = gen_id;
+    res->entries = g_list_reverse(entries);
+    g_idle_add(apply_mounts_idle, res);
+    return NULL;
+}
+
+static void start_async_mounts_load(void) {
+    app.bookmarks_gen++;
+    GThread *t = g_thread_new("mounts-loader", mounts_load_worker, GUINT_TO_POINTER(app.bookmarks_gen));
+    if (t) g_thread_unref(t);
+}
+
 static void load_bookmarks(void) {
     app.trash_sidebar_icon = NULL;
+    app.mounts_box = NULL;
     if (!app.bookmarks_box) return;
     GList *children = gtk_container_get_children(GTK_CONTAINER(app.bookmarks_box));
     for (GList *l = children; l != NULL; l = l->next) {
@@ -6995,25 +7097,9 @@ static void load_bookmarks(void) {
     add_sidebar_item("Trash", "trash:///", "user-trash", TRUE, FALSE, NULL);
     start_async_trash_icon_check();
 
-    GVolumeMonitor *monitor = g_volume_monitor_get();
-    GList *mounts = g_volume_monitor_get_mounts(monitor);
-    for (GList *l = mounts; l != NULL; l = l->next) {
-        GMount *mount = G_MOUNT(l->data);
-        GFile *root = g_mount_get_root(mount);
-        char *path = g_file_get_path(root);
-        char *name = g_mount_get_name(mount);
-
-        if (path && name) {
-            add_sidebar_item(name, path, "drive-removable-media", FALSE, TRUE, mount);
-        }
-
-        g_free(path);
-        g_free(name);
-        g_object_unref(root);
-        g_object_unref(mount);
-    }
-    g_list_free(mounts);
-    g_object_unref(monitor);
+    app.mounts_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_box_pack_start(GTK_BOX(app.bookmarks_box), app.mounts_box, FALSE, FALSE, 0);
+    start_async_mounts_load();
 
     GtkWidget *sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
     gtk_box_pack_start(GTK_BOX(app.bookmarks_box), sep, FALSE, FALSE, 4);
@@ -7293,6 +7379,7 @@ static void on_main_window_destroy(GtkWidget *w, gpointer data) {
         app.zoom_debounce_id = 0;
     }
     app.window = NULL;
+    app.mounts_box = NULL;
     app.trash_sidebar_icon = NULL;
     gtk_main_quit();
 }
@@ -7487,20 +7574,40 @@ static void build_ui(void) {
     }
 }
 
+static gpointer pixbuf_warmup_worker(gpointer data) {
+    (void)data;
+    if (app.is_quitting) return NULL;
+    g_slist_free(gdk_pixbuf_get_formats());
+    g_mutex_lock(&app.pixbuf_mutex);
+    GdkPixbufLoader *svg_warmup = gdk_pixbuf_loader_new_with_mime_type("image/svg+xml", NULL);
+    if (svg_warmup) {
+        gdk_pixbuf_loader_close(svg_warmup, NULL);
+        g_object_unref(svg_warmup);
+    }
+    g_mutex_unlock(&app.pixbuf_mutex);
+    return NULL;
+}
+
+static gboolean startup_deferred_idle(gpointer data) {
+    (void)data;
+    if (app.is_quitting) return G_SOURCE_REMOVE;
+    if (app.startup_dir) {
+        char *dir = app.startup_dir;
+        app.startup_dir = NULL;
+        navigate_to(dir, FALSE);
+        g_free(dir);
+    }
+    GThread *wt = g_thread_new("pixbuf-warmup", pixbuf_warmup_worker, NULL);
+    if (wt) g_thread_unref(wt);
+    return G_SOURCE_REMOVE;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     gtk_init(&argc, &argv);
 
     pthread_mutex_init(&app.state_mutex, NULL);
     g_mutex_init(&app.pixbuf_mutex);
-    g_slist_free(gdk_pixbuf_get_formats());
-    {
-        GdkPixbufLoader *svg_warmup = gdk_pixbuf_loader_new_with_mime_type("image/svg+xml", NULL);
-        if (svg_warmup) {
-            gdk_pixbuf_loader_close(svg_warmup, NULL);
-            g_object_unref(svg_warmup);
-        }
-    }
 
     app.thumb_result_queue = g_async_queue_new_full((GDestroyNotify)free_thumbnail_result);
     guint n_workers = g_get_num_processors();
@@ -7517,7 +7624,8 @@ int main(int argc, char **argv) {
     build_ui();
 
     const char *start_dir = (argc > 1) ? argv[1] : g_get_home_dir();
-    navigate_to(start_dir ? start_dir : "/", FALSE);
+    app.startup_dir = g_strdup(start_dir ? start_dir : "/");
+    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, startup_deferred_idle, NULL, NULL);
 
     gtk_main();
 
@@ -7548,9 +7656,16 @@ int main(int argc, char **argv) {
     }
 
     if (app.icon_cache) {
+        GHashTableIter iter;
+        gpointer key, val;
+        g_hash_table_iter_init(&iter, app.icon_cache);
+        while (g_hash_table_iter_next(&iter, &key, &val)) {
+            if (val) g_object_unref(val);
+        }
         g_hash_table_destroy(app.icon_cache);
         app.icon_cache = NULL;
     }
+    g_free(app.startup_dir);
 
     g_free(app.pending_select_path);
     g_free(app.cached_free_space_dir);
