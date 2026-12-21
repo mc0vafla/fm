@@ -13,7 +13,4 @@ $(TARGET): $(SRC)
 clean:
 	rm -f $(TARGET)
 
-install: $(TARGET)
-	install -Dm755 $(TARGET) /usr/local/bin/$(TARGET)
-
-.PHONY: all clean install
+.PHONY: all clean
