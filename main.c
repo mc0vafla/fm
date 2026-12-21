@@ -244,43 +244,185 @@ static char *get_local_trash_info_dir(void) {
     return g_build_filename(g_get_user_data_dir(), "Trash", "info", NULL);
 }
 
-static int broot_fuzzy_score(const char *query, const char *target, int *match_positions, int max_positions, int *out_count) {
-    if (out_count) *out_count = 0;
-    if (!query || !*query || !target || !*target) return 0;
+static const unsigned char g_ascii_lower_lut[256] = {
+    0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+    16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,
+    32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,
+    48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,
+    64,'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o',
+    'p','q','r','s','t','u','v','w','x','y','z',91,92,93,94,95,
+    96,'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o',
+    'p','q','r','s','t','u','v','w','x','y','z',123,124,125,126,127,
+    128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,
+    144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,
+    160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,
+    176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,
+    192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,
+    208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,
+    224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,
+    240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255
+};
 
-    gboolean case_sensitive = FALSE;
+static inline void append_markup_escaped_n(GString *out, const char *s, size_t len) {
+    size_t start = 0;
+    for (size_t i = 0; i < len; i++) {
+        const char *rep = NULL;
+        switch (s[i]) {
+            case '&':  rep = "&amp;";  break;
+            case '<':  rep = "&lt;";   break;
+            case '>':  rep = "&gt;";   break;
+            case '"':  rep = "&quot;"; break;
+            case '\'': rep = "&apos;"; break;
+            default:   break;
+        }
+        if (rep) {
+            if (i > start) g_string_append_len(out, s + start, (gssize)(i - start));
+            g_string_append(out, rep);
+            start = i + 1;
+        }
+    }
+    if (len > start) g_string_append_len(out, s + start, (gssize)(len - start));
+}
+
+typedef struct {
+    gunichar q_chars[256];
+    unsigned char ascii_q[256];
+    int q_len;
+    gboolean case_sensitive;
+    gboolean is_ascii;
+    gboolean has_slash;
+} BrootQuery;
+
+static gboolean broot_query_init(BrootQuery *q, const char *query) {
+    q->q_len = 0;
+    q->case_sensitive = FALSE;
+    q->is_ascii = TRUE;
+    q->has_slash = FALSE;
+    if (!query || !*query) return FALSE;
+
     for (const char *p = query; *p; p = g_utf8_next_char(p)) {
-        gunichar uc = g_utf8_get_char(p);
-        if (g_unichar_isupper(uc)) {
-            case_sensitive = TRUE;
-            break;
+        unsigned char b = (unsigned char)*p;
+        if (b == '/') q->has_slash = TRUE;
+        if (b >= 0x80) {
+            q->is_ascii = FALSE;
+            gunichar uc = g_utf8_get_char(p);
+            if (g_unichar_isupper(uc)) q->case_sensitive = TRUE;
+        } else if (b >= 'A' && b <= 'Z') {
+            q->case_sensitive = TRUE;
         }
     }
 
-    gunichar q_chars[256];
-    int q_len = 0;
-    for (const char *p = query; *p && q_len < 256; p = g_utf8_next_char(p)) {
-        gunichar uc = g_utf8_get_char(p);
-        q_chars[q_len++] = case_sensitive ? uc : g_unichar_tolower(uc);
+    int len = 0;
+    if (q->is_ascii) {
+        for (const unsigned char *p = (const unsigned char *)query; *p && len < 256; p++) {
+            unsigned char c = q->case_sensitive ? *p : g_ascii_lower_lut[*p];
+            q->ascii_q[len] = c;
+            q->q_chars[len] = (gunichar)c;
+            len++;
+        }
+    } else {
+        for (const char *p = query; *p && len < 256; p = g_utf8_next_char(p)) {
+            gunichar uc = g_utf8_get_char(p);
+            q->q_chars[len++] = q->case_sensitive ? uc : g_unichar_tolower(uc);
+        }
     }
-    if (q_len == 0) return 0;
+    q->q_len = len;
+    return len > 0;
+}
+
+static int broot_fuzzy_score_q(const BrootQuery *q, const char *target, int *match_positions, int max_positions, int *out_count) {
+    if (out_count) *out_count = 0;
+    if (!q || q->q_len == 0 || !target || !*target) return 0;
+
+    int pos_buf[256];
+    int q_len = q->q_len;
+    gboolean want_pos = (match_positions != NULL && out_count != NULL);
+
+    if (q->is_ascii) {
+        const unsigned char *tp = (const unsigned char *)target;
+        int qi = 0;
+        int prev_match_byte = -1;
+        int consecutive = 0;
+        int score = 0;
+        int first_pos = -1;
+        unsigned char prev_c = 0;
+        gboolean fell_back = FALSE;
+
+        for (int i = 0; tp[i] && qi < q_len; i++) {
+            unsigned char c = tp[i];
+            if (c >= 0x80) {
+                fell_back = TRUE;
+                break;
+            }
+            unsigned char cmp_c = q->case_sensitive ? c : g_ascii_lower_lut[c];
+            if (cmp_c == q->ascii_q[qi]) {
+                if (first_pos < 0) first_pos = i;
+                if (want_pos) pos_buf[qi] = i;
+                score += 10;
+                if (i == 0) {
+                    score += 35;
+                } else if (prev_c == '/' || prev_c == '_' || prev_c == '-' || prev_c == '.' || prev_c == ' ') {
+                    score += 25;
+                } else if ((prev_c >= 'a' && prev_c <= 'z') && (c >= 'A' && c <= 'Z')) {
+                    score += 20;
+                }
+                if (prev_match_byte >= 0 && i == prev_match_byte + 1) {
+                    consecutive++;
+                    score += 15 + consecutive * 5;
+                } else {
+                    consecutive = 0;
+                    if (prev_match_byte >= 0) {
+                        int gap = i - prev_match_byte;
+                        score -= (gap > 20 ? 20 : gap);
+                    }
+                }
+                prev_match_byte = i;
+                qi++;
+            }
+            prev_c = c;
+        }
+
+        if (!fell_back) {
+            if (qi < q_len) return 0;
+            int total_len = (prev_match_byte >= 0) ? prev_match_byte + 1 : 0;
+            while (tp[total_len]) total_len++;
+            if (first_pos == 0) {
+                score += 40;
+                if (consecutive == q_len - 1 && total_len == q_len) {
+                    score += 200;
+                }
+            }
+            score -= (total_len / 4);
+            if (score < 1) score = 1;
+            if (want_pos) {
+                int copy_n = (q_len < max_positions) ? q_len : max_positions;
+                memcpy(match_positions, pos_buf, sizeof(int) * (size_t)copy_n);
+                *out_count = copy_n;
+            }
+            return score;
+        }
+    }
 
     const char *t_ptr = target;
     int qi = 0;
-    int pos_buf[256];
     int prev_match_byte = -1;
+    int prev_char_bytes = 0;
     int consecutive = 0;
     int score = 0;
     int t_char_idx = 0;
+    int first_pos = -1;
     gunichar prev_uc = 0;
 
     while (*t_ptr && qi < q_len) {
+        const char *next = g_utf8_next_char(t_ptr);
+        int char_bytes = (int)(next - t_ptr);
         gunichar uc = g_utf8_get_char(t_ptr);
-        gunichar cmp_uc = case_sensitive ? uc : g_unichar_tolower(uc);
+        gunichar cmp_uc = q->case_sensitive ? uc : g_unichar_tolower(uc);
         int byte_off = (int)(t_ptr - target);
 
-        if (cmp_uc == q_chars[qi]) {
-            pos_buf[qi] = byte_off;
+        if (cmp_uc == q->q_chars[qi]) {
+            if (first_pos < 0) first_pos = byte_off;
+            if (want_pos) pos_buf[qi] = byte_off;
             score += 10;
 
             if (t_char_idx == 0) {
@@ -291,7 +433,7 @@ static int broot_fuzzy_score(const char *query, const char *target, int *match_p
                 score += 20;
             }
 
-            if (prev_match_byte >= 0 && byte_off == prev_match_byte + (int)g_unichar_to_utf8(prev_uc, NULL)) {
+            if (prev_match_byte >= 0 && byte_off == prev_match_byte + prev_char_bytes) {
                 consecutive++;
                 score += 15 + consecutive * 5;
             } else {
@@ -303,34 +445,33 @@ static int broot_fuzzy_score(const char *query, const char *target, int *match_p
             }
 
             prev_match_byte = byte_off;
+            prev_char_bytes = char_bytes;
             qi++;
         }
 
         prev_uc = uc;
-        t_ptr = g_utf8_next_char(t_ptr);
+        t_ptr = next;
         t_char_idx++;
     }
 
-    if (qi < q_len) {
-        return 0;
-    }
+    if (qi < q_len) return 0;
 
-    if (pos_buf[0] == 0) {
+    if (first_pos == 0) {
         score += 40;
         if (consecutive == q_len - 1 && *t_ptr == '\0') {
             score += 200;
         }
     }
 
-    int total_len = (int)strlen(target);
+    const char *end_ptr = t_ptr;
+    while (*end_ptr) end_ptr++;
+    int total_len = (int)(end_ptr - target);
     score -= (total_len / 4);
     if (score < 1) score = 1;
 
-    if (match_positions && out_count) {
+    if (want_pos) {
         int copy_n = (q_len < max_positions) ? q_len : max_positions;
-        for (int i = 0; i < copy_n; i++) {
-            match_positions[i] = pos_buf[i];
-        }
+        memcpy(match_positions, pos_buf, sizeof(int) * (size_t)copy_n);
         *out_count = copy_n;
     }
 
@@ -343,26 +484,25 @@ static char *build_highlighted_markup(const char *text, const int *match_positio
         return g_markup_escape_text(text, -1);
     }
 
-    GString *out = g_string_new(NULL);
+    size_t tlen = strlen(text);
+    GString *out = g_string_sized_new(tlen + (size_t)match_count * 48 + 16);
     const char *p = text;
     int mi = 0;
 
     while (*p) {
         int byte_off = (int)(p - text);
         const char *next = g_utf8_next_char(p);
-        int char_bytes = (int)(next - p);
-        char *escaped = g_markup_escape_text(p, char_bytes);
+        size_t char_bytes = (size_t)(next - p);
 
         if (mi < match_count && byte_off == match_positions[mi]) {
             g_string_append(out, "<span foreground=\"#e5c07b\" weight=\"bold\">");
-            g_string_append(out, escaped);
+            append_markup_escaped_n(out, p, char_bytes);
             g_string_append(out, "</span>");
             mi++;
         } else {
-            g_string_append(out, escaped);
+            append_markup_escaped_n(out, p, char_bytes);
         }
 
-        g_free(escaped);
         p = next;
     }
 
@@ -597,31 +737,53 @@ typedef struct {
 static void status_scan_dir_fast(const char *root_path, GCancellable *cancel, guint64 *out_size, guint64 *out_items) {
     if (!root_path || g_cancellable_is_cancelled(cancel)) return;
 
-    GPtrArray *stack = g_ptr_array_new_with_free_func(g_free);
+    GPtrArray *stack = g_ptr_array_new();
     g_ptr_array_add(stack, g_strdup(root_path));
 
     while (stack->len > 0 && !g_cancellable_is_cancelled(cancel)) {
-        char *cur_dir = g_strdup((const char *)g_ptr_array_index(stack, stack->len - 1));
-        g_ptr_array_set_size(stack, stack->len - 1);
+        char *cur_dir = g_ptr_array_index(stack, stack->len - 1);
+        stack->len--;
 
         DIR *dir = opendir(cur_dir);
         if (dir) {
             int dfd = dirfd(dir);
+            size_t cur_len = strlen(cur_dir);
+            gboolean cur_has_slash = (cur_len > 0 && cur_dir[cur_len - 1] == '/');
             struct dirent *ent;
             while ((ent = readdir(dir)) != NULL) {
                 if (g_cancellable_is_cancelled(cancel)) break;
                 const char *name = ent->d_name;
                 if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
 
-                struct stat st;
-                if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                unsigned char dt = ent->d_type;
+                if (dt == DT_DIR) {
                     (*out_items)++;
-                    if (S_ISDIR(st.st_mode)) {
-                        if (*out_items < 50000) {
-                            g_ptr_array_add(stack, g_build_filename(cur_dir, name, NULL));
+                    if (*out_items < 50000) {
+                        size_t nlen = strlen(name);
+                        char *child = g_malloc(cur_len + (cur_has_slash ? 0 : 1) + nlen + 1);
+                        memcpy(child, cur_dir, cur_len);
+                        size_t off = cur_len;
+                        if (!cur_has_slash) child[off++] = '/';
+                        memcpy(child + off, name, nlen + 1);
+                        g_ptr_array_add(stack, child);
+                    }
+                } else {
+                    struct stat st;
+                    if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                        (*out_items)++;
+                        if (S_ISDIR(st.st_mode)) {
+                            if (*out_items < 50000) {
+                                size_t nlen = strlen(name);
+                                char *child = g_malloc(cur_len + (cur_has_slash ? 0 : 1) + nlen + 1);
+                                memcpy(child, cur_dir, cur_len);
+                                size_t off = cur_len;
+                                if (!cur_has_slash) child[off++] = '/';
+                                memcpy(child + off, name, nlen + 1);
+                                g_ptr_array_add(stack, child);
+                            }
+                        } else if (S_ISREG(st.st_mode)) {
+                            *out_size += (guint64)st.st_size;
                         }
-                    } else if (S_ISREG(st.st_mode)) {
-                        *out_size += (guint64)st.st_size;
                     }
                 }
                 if (*out_items >= 50000) break;
@@ -632,6 +794,9 @@ static void status_scan_dir_fast(const char *root_path, GCancellable *cancel, gu
         if (*out_items >= 50000) break;
     }
 
+    for (guint i = 0; i < stack->len; i++) {
+        g_free(g_ptr_array_index(stack, i));
+    }
     g_ptr_array_free(stack, TRUE);
 }
 
@@ -954,8 +1119,6 @@ static void setup_dir_monitor(const char *path) {
 typedef struct {
     DirEntryItem *item;
     int score;
-    int match_pos[256];
-    int match_count;
 } FilteredEntry;
 
 static int compare_filtered_entries(gconstpointer a, gconstpointer b) {
@@ -1123,69 +1286,86 @@ static void populate_view_from_entries(void) {
     int active_size = (app.view_mode == VIEW_MODE_ICONS) ? app.icon_size : list_icon_size;
     gboolean filtering = (app.search_query[0] != '\0');
 
-    GList *filtered = NULL;
-    for (GList *l = app.current_entries; l != NULL; l = l->next) {
-        DirEntryItem *it = l->data;
-        if (filtering) {
-            int pos[256];
-            int cnt = 0;
-            int score = broot_fuzzy_score(app.search_query, it->name, pos, 256, &cnt);
-            if (score <= 0) continue;
-            FilteredEntry *fe = g_new0(FilteredEntry, 1);
-            fe->item = it;
-            fe->score = score;
-            fe->match_count = cnt;
-            if (cnt > 0) memcpy(fe->match_pos, pos, sizeof(int) * cnt);
-            filtered = g_list_prepend(filtered, fe);
-        } else {
-            FilteredEntry *fe = g_new0(FilteredEntry, 1);
-            fe->item = it;
-            fe->score = 0;
-            fe->match_count = 0;
-            filtered = g_list_prepend(filtered, fe);
-        }
-    }
-
-    if (filtering) {
-        filtered = g_list_sort(filtered, compare_filtered_entries);
-    } else {
-        filtered = g_list_reverse(filtered);
-    }
-
     GtkTreeModel *model = GTK_TREE_MODEL(app.list_store);
     int row_idx = 0;
-    for (GList *l = filtered; l != NULL; l = l->next, row_idx++) {
-        FilteredEntry *fe = l->data;
-        DirEntryItem *it = fe->item;
 
-        GdkPixbuf *pix = get_cached_icon_by_ext(it->is_dir, it->name, active_size);
-        char *sz_str = format_size(it->size, it->is_dir);
-        char *safe_utf8 = g_filename_display_name(it->name ? it->name : "");
-        char *disp_markup = filtering
-            ? build_highlighted_markup(safe_utf8, fe->match_pos, fe->match_count)
-            : g_markup_escape_text(safe_utf8, -1);
-        g_free(safe_utf8);
-
-        GtkTreeIter iter;
-        gtk_list_store_insert_with_values(app.list_store, &iter, -1,
-                                          COL_PIXBUF, pix,
-                                          COL_NAME, it->name,
-                                          COL_DISPLAY_NAME, disp_markup,
-                                          COL_SIZE, sz_str,
-                                          COL_IS_DIR, it->is_dir,
-                                          COL_FULL_PATH, it->full_path,
-                                          -1);
-
-        if (it->full_path) {
-            g_hash_table_insert(app.row_idx_map, g_strdup(it->full_path), GINT_TO_POINTER(row_idx + 1));
+    if (filtering) {
+        BrootQuery bq;
+        broot_query_init(&bq, app.search_query);
+        GArray *filtered = g_array_new(FALSE, FALSE, sizeof(FilteredEntry));
+        for (GList *l = app.current_entries; l != NULL; l = l->next) {
+            DirEntryItem *it = l->data;
+            int score = broot_fuzzy_score_q(&bq, it->name, NULL, 0, NULL);
+            if (score <= 0) continue;
+            FilteredEntry fe;
+            fe.item = it;
+            fe.score = score;
+            g_array_append_val(filtered, fe);
         }
+        if (filtered->len > 1) {
+            g_array_sort(filtered, compare_filtered_entries);
+        }
+        for (guint i = 0; i < filtered->len; i++, row_idx++) {
+            FilteredEntry *fe = &g_array_index(filtered, FilteredEntry, i);
+            DirEntryItem *it = fe->item;
 
-        if (pix) g_object_unref(pix);
-        g_free(sz_str);
-        g_free(disp_markup);
+            GdkPixbuf *pix = get_cached_icon_by_ext(it->is_dir, it->name, active_size);
+            char *sz_str = format_size(it->size, it->is_dir);
+            char *safe_utf8 = g_filename_display_name(it->name ? it->name : "");
+            int pos[256];
+            int cnt = 0;
+            broot_fuzzy_score_q(&bq, safe_utf8, pos, 256, &cnt);
+            char *disp_markup = build_highlighted_markup(safe_utf8, pos, cnt);
+            g_free(safe_utf8);
+
+            GtkTreeIter iter;
+            gtk_list_store_insert_with_values(app.list_store, &iter, -1,
+                                              COL_PIXBUF, pix,
+                                              COL_NAME, it->name,
+                                              COL_DISPLAY_NAME, disp_markup,
+                                              COL_SIZE, sz_str,
+                                              COL_IS_DIR, it->is_dir,
+                                              COL_FULL_PATH, it->full_path,
+                                              -1);
+
+            if (it->full_path) {
+                g_hash_table_insert(app.row_idx_map, g_strdup(it->full_path), GINT_TO_POINTER(row_idx + 1));
+            }
+
+            if (pix) g_object_unref(pix);
+            g_free(sz_str);
+            g_free(disp_markup);
+        }
+        g_array_free(filtered, TRUE);
+    } else {
+        for (GList *l = app.current_entries; l != NULL; l = l->next, row_idx++) {
+            DirEntryItem *it = l->data;
+
+            GdkPixbuf *pix = get_cached_icon_by_ext(it->is_dir, it->name, active_size);
+            char *sz_str = format_size(it->size, it->is_dir);
+            char *safe_utf8 = g_filename_display_name(it->name ? it->name : "");
+            char *disp_markup = g_markup_escape_text(safe_utf8, -1);
+            g_free(safe_utf8);
+
+            GtkTreeIter iter;
+            gtk_list_store_insert_with_values(app.list_store, &iter, -1,
+                                              COL_PIXBUF, pix,
+                                              COL_NAME, it->name,
+                                              COL_DISPLAY_NAME, disp_markup,
+                                              COL_SIZE, sz_str,
+                                              COL_IS_DIR, it->is_dir,
+                                              COL_FULL_PATH, it->full_path,
+                                              -1);
+
+            if (it->full_path) {
+                g_hash_table_insert(app.row_idx_map, g_strdup(it->full_path), GINT_TO_POINTER(row_idx + 1));
+            }
+
+            if (pix) g_object_unref(pix);
+            g_free(sz_str);
+            g_free(disp_markup);
+        }
     }
-
-    g_list_free_full(filtered, g_free);
 
     if (app.view_mode == VIEW_MODE_LIST) {
         if (app.tree_view && GTK_IS_TREE_VIEW(app.tree_view)) {
@@ -4512,13 +4692,12 @@ typedef struct {
     char *full_path;
     goffset size;
     gboolean is_dir;
+    guint32 name_off;
 } BrootIndexItem;
 
 typedef struct {
     BrootIndexItem *item;
     int score;
-    int match_pos[256];
-    int match_count;
 } BrootMatch;
 
 typedef struct {
@@ -4570,7 +4749,6 @@ static void free_broot_index_item(gpointer data) {
     BrootIndexItem *it = data;
     if (!it) return;
     g_free(it->rel_path);
-    g_free(it->name);
     g_free(it->full_path);
     g_free(it);
 }
@@ -4625,8 +4803,8 @@ static void broot_ctx_unref(BrootSearchCtx *ctx) {
 }
 
 static int compare_broot_matches(gconstpointer a, gconstpointer b) {
-    const BrootMatch *ma = *(const BrootMatch **)a;
-    const BrootMatch *mb = *(const BrootMatch **)b;
+    const BrootMatch *ma = a;
+    const BrootMatch *mb = b;
     if (ma->score != mb->score) return (mb->score > ma->score) ? 1 : -1;
     if (ma->item->is_dir != mb->item->is_dir) return ma->item->is_dir ? -1 : 1;
     return g_utf8_collate(ma->item->rel_path, mb->item->rel_path);
@@ -4648,6 +4826,10 @@ static void broot_walk_subtree(BrootIndexStore *store, GCancellable *cancel, gbo
     if (!dir) return;
     int dfd = dirfd(dir);
 
+    size_t abs_len = strlen(abs_dir);
+    gboolean abs_has_slash = (abs_len > 0 && abs_dir[abs_len - 1] == '/');
+    size_t rel_len = (rel_prefix && *rel_prefix) ? strlen(rel_prefix) : 0;
+
     GPtrArray *batch = g_ptr_array_new();
     GPtrArray *subdirs = g_ptr_array_new();
 
@@ -4658,28 +4840,52 @@ static void broot_walk_subtree(BrootIndexStore *store, GCancellable *cancel, gbo
         if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
         if (!include_hidden && name[0] == '.') continue;
 
-        struct stat st;
         gboolean is_dir = FALSE;
+        gboolean is_lnk = FALSE;
         goffset sz = 0;
-        if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-            is_dir = S_ISDIR(st.st_mode);
-            sz = st.st_size;
+        unsigned char dt = ent->d_type;
+        if (dt == DT_DIR) {
+            is_dir = TRUE;
+        } else {
+            struct stat st;
+            if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                is_dir = S_ISDIR(st.st_mode);
+                is_lnk = S_ISLNK(st.st_mode);
+                sz = st.st_size;
+            }
         }
 
-        char *full_path = g_build_filename(abs_dir, name, NULL);
-        char *rel_path = (rel_prefix && *rel_prefix)
-            ? g_build_filename(rel_prefix, name, NULL)
-            : g_strdup(name);
+        size_t nlen = strlen(name);
+        char *full_path = g_malloc(abs_len + (abs_has_slash ? 0 : 1) + nlen + 1);
+        memcpy(full_path, abs_dir, abs_len);
+        size_t foff = abs_len;
+        if (!abs_has_slash) full_path[foff++] = '/';
+        memcpy(full_path + foff, name, nlen + 1);
 
-        BrootIndexItem *it = g_new0(BrootIndexItem, 1);
-        it->name = g_strdup(name);
+        char *rel_path;
+        guint32 name_off;
+        if (rel_len > 0) {
+            rel_path = g_malloc(rel_len + 1 + nlen + 1);
+            memcpy(rel_path, rel_prefix, rel_len);
+            rel_path[rel_len] = '/';
+            memcpy(rel_path + rel_len + 1, name, nlen + 1);
+            name_off = (guint32)(rel_len + 1);
+        } else {
+            rel_path = g_malloc(nlen + 1);
+            memcpy(rel_path, name, nlen + 1);
+            name_off = 0;
+        }
+
+        BrootIndexItem *it = g_new(BrootIndexItem, 1);
         it->rel_path = rel_path;
+        it->name = rel_path + name_off;
         it->full_path = full_path;
         it->size = sz;
         it->is_dir = is_dir;
+        it->name_off = name_off;
         g_ptr_array_add(batch, it);
 
-        if (is_dir && !S_ISLNK(st.st_mode)) {
+        if (is_dir && !is_lnk) {
             g_ptr_array_add(subdirs, it);
         }
     }
@@ -4747,23 +4953,35 @@ static gpointer broot_indexer_coordinator(gpointer data) {
             if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
             if (!args->include_hidden && name[0] == '.') continue;
 
-            struct stat st;
             gboolean is_dir = FALSE;
+            gboolean is_lnk = FALSE;
             goffset sz = 0;
-            if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-                is_dir = S_ISDIR(st.st_mode);
-                sz = st.st_size;
+            unsigned char dt = ent->d_type;
+            if (dt == DT_DIR) {
+                is_dir = TRUE;
+            } else {
+                struct stat st;
+                if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                    is_dir = S_ISDIR(st.st_mode);
+                    is_lnk = S_ISLNK(st.st_mode);
+                    sz = st.st_size;
+                }
             }
 
-            BrootIndexItem *it = g_new0(BrootIndexItem, 1);
-            it->name = g_strdup(name);
-            it->rel_path = g_strdup(name);
+            size_t nlen = strlen(name);
+            char *rel_path = g_malloc(nlen + 1);
+            memcpy(rel_path, name, nlen + 1);
+
+            BrootIndexItem *it = g_new(BrootIndexItem, 1);
+            it->rel_path = rel_path;
+            it->name = rel_path;
             it->full_path = g_build_filename(args->root_dir, name, NULL);
             it->size = sz;
             it->is_dir = is_dir;
+            it->name_off = 0;
             g_ptr_array_add(top_batch, it);
 
-            if (is_dir && !S_ISLNK(st.st_mode)) {
+            if (is_dir && !is_lnk) {
                 g_ptr_array_add(top_subdirs, it);
             }
         }
@@ -4885,7 +5103,12 @@ static gpointer broot_search_worker(gpointer data) {
     }
     pthread_mutex_unlock(&store->lock);
 
-    GPtrArray *matches = g_ptr_array_new_with_free_func(g_free);
+    BrootQuery bq;
+    if (has_query) {
+        has_query = broot_query_init(&bq, query);
+    }
+
+    GArray *matches = g_array_new(FALSE, FALSE, sizeof(BrootMatch));
 
     for (guint i = 0; i < len; i++) {
         if ((i & 511) == 0 && g_cancellable_is_cancelled(task->cancel)) {
@@ -4894,39 +5117,33 @@ static gpointer broot_search_worker(gpointer data) {
         BrootIndexItem *it = snap[i];
         if (!has_query) {
             if (matches->len < 200) {
-                BrootMatch *m = g_new0(BrootMatch, 1);
-                m->item = it;
-                g_ptr_array_add(matches, m);
+                BrootMatch m;
+                m.item = it;
+                m.score = 0;
+                g_array_append_val(matches, m);
             } else {
                 break;
             }
             continue;
         }
 
-        int pos[256];
-        int cnt = 0;
         int score = 0;
-
         if (has_slash) {
-            score = broot_fuzzy_score(query, it->rel_path, pos, 256, &cnt);
+            score = broot_fuzzy_score_q(&bq, it->rel_path, NULL, 0, NULL);
         } else {
-            int name_score = broot_fuzzy_score(query, it->name, pos, 256, &cnt);
+            int name_score = broot_fuzzy_score_q(&bq, it->name, NULL, 0, NULL);
             if (name_score > 0) {
                 score = name_score + 100;
-                int name_off = (int)(strlen(it->rel_path) - strlen(it->name));
-                for (int k = 0; k < cnt; k++) pos[k] += name_off;
             } else {
-                score = broot_fuzzy_score(query, it->rel_path, pos, 256, &cnt);
+                score = broot_fuzzy_score_q(&bq, it->rel_path, NULL, 0, NULL);
             }
         }
 
         if (score > 0) {
-            BrootMatch *m = g_new0(BrootMatch, 1);
-            m->item = it;
-            m->score = score;
-            m->match_count = cnt;
-            if (cnt > 0) memcpy(m->match_pos, pos, sizeof(int) * cnt);
-            g_ptr_array_add(matches, m);
+            BrootMatch m;
+            m.item = it;
+            m.score = score;
+            g_array_append_val(matches, m);
         }
     }
 
@@ -4934,18 +5151,33 @@ static gpointer broot_search_worker(gpointer data) {
 
     if (!g_cancellable_is_cancelled(task->cancel)) {
         if (has_query && matches->len > 1) {
-            g_ptr_array_sort(matches, compare_broot_matches);
+            g_array_sort(matches, compare_broot_matches);
         }
 
         guint limit = matches->len < 200 ? matches->len : 200;
         GPtrArray *rows = g_ptr_array_new_with_free_func(free_broot_ready_row);
         for (guint i = 0; i < limit; i++) {
-            BrootMatch *m = g_ptr_array_index(matches, i);
+            BrootMatch *m = &g_array_index(matches, BrootMatch, i);
             BrootIndexItem *it = m->item;
             BrootReadyRow *r = g_new0(BrootReadyRow, 1);
-            r->markup = has_query
-                ? build_highlighted_markup(it->rel_path, m->match_pos, m->match_count)
-                : g_markup_escape_text(it->rel_path, -1);
+            if (has_query) {
+                int pos[256];
+                int cnt = 0;
+                if (has_slash) {
+                    broot_fuzzy_score_q(&bq, it->rel_path, pos, 256, &cnt);
+                } else {
+                    int name_score = broot_fuzzy_score_q(&bq, it->name, pos, 256, &cnt);
+                    if (name_score > 0) {
+                        int noff = (int)it->name_off;
+                        for (int k = 0; k < cnt; k++) pos[k] += noff;
+                    } else {
+                        broot_fuzzy_score_q(&bq, it->rel_path, pos, 256, &cnt);
+                    }
+                }
+                r->markup = build_highlighted_markup(it->rel_path, pos, cnt);
+            } else {
+                r->markup = g_markup_escape_text(it->rel_path, -1);
+            }
             r->size_str = format_size(it->size, it->is_dir);
             r->full_path = g_strdup(it->full_path);
             r->name = g_strdup(it->name);
@@ -4963,7 +5195,7 @@ static gpointer broot_search_worker(gpointer data) {
         g_idle_add(apply_broot_results_idle, res);
     }
 
-    g_ptr_array_free(matches, TRUE);
+    g_array_free(matches, TRUE);
     broot_index_store_unref(store);
     g_object_unref(task->cancel);
     broot_ctx_unref(task->ctx);
@@ -5398,28 +5630,22 @@ static char *highlight_rg_line(const char *line_text, const char *query, gboolea
         return g_markup_escape_text(trimmed, -1);
     }
 
-    GString *out = g_string_new(NULL);
+    GString *out = g_string_sized_new(strlen(trimmed) + 64);
     size_t qlen = strlen(query);
     const char *p = trimmed;
 
     while (*p) {
         const char *hit = case_sensitive ? strstr(p, query) : strcasestr(p, query);
         if (!hit) {
-            char *esc = g_markup_escape_text(p, -1);
-            g_string_append(out, esc);
-            g_free(esc);
+            append_markup_escaped_n(out, p, strlen(p));
             break;
         }
         if (hit > p) {
-            char *esc_pre = g_markup_escape_text(p, (gssize)(hit - p));
-            g_string_append(out, esc_pre);
-            g_free(esc_pre);
+            append_markup_escaped_n(out, p, (size_t)(hit - p));
         }
-        char *esc_hit = g_markup_escape_text(hit, (gssize)qlen);
         g_string_append(out, "<span foreground=\"#e5c07b\" weight=\"bold\">");
-        g_string_append(out, esc_hit);
+        append_markup_escaped_n(out, hit, qlen);
         g_string_append(out, "</span>");
-        g_free(esc_hit);
         p = hit + qlen;
     }
 
@@ -7667,11 +7893,18 @@ int main(int argc, char **argv) {
     }
     g_free(app.startup_dir);
 
+    if (app.thumb_result_queue) {
+        g_async_queue_unref(app.thumb_result_queue);
+        app.thumb_result_queue = NULL;
+    }
+
+    g_free(app.current_dir);
     g_free(app.pending_select_path);
     g_free(app.cached_free_space_dir);
     g_free(app.cached_free_space_str);
 
     g_list_free_full(app.current_entries, free_dir_entry_item);
+    g_mutex_clear(&app.pixbuf_mutex);
     pthread_mutex_destroy(&app.state_mutex);
 
     return 0;
