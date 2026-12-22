@@ -177,6 +177,9 @@ typedef struct {
     guint scroll_thumb_debounce_id;
     guint zoom_debounce_id;
     gint active_ffmpeg_count;
+    gint max_ffmpeg_count;
+    GMutex ffmpeg_mutex;
+    GCond ffmpeg_cond;
 
     GtkWidget *tree_scroll;
     GtkWidget *icon_scroll;
@@ -1257,6 +1260,9 @@ static void populate_view_from_entries(void) {
     pthread_mutex_lock(&app.state_mutex);
     app.generation_id++;
     pthread_mutex_unlock(&app.state_mutex);
+    g_mutex_lock(&app.ffmpeg_mutex);
+    g_cond_broadcast(&app.ffmpeg_cond);
+    g_mutex_unlock(&app.ffmpeg_mutex);
 
     if (app.scroll_thumb_debounce_id > 0) {
         g_source_remove(app.scroll_thumb_debounce_id);
@@ -2144,7 +2150,38 @@ static GdkPixbuf *get_cached_icon_by_ext(gboolean is_dir, const char *name, int 
     return load_first_available_icon(fallback_icons, 1, size);
 }
 
-static GdkPixbuf *get_heavy_thumbnail(const char *full_path, int size) {
+static gboolean acquire_ffmpeg_slot(guint gen_id) {
+    gboolean acquired = FALSE;
+    g_mutex_lock(&app.ffmpeg_mutex);
+    while (TRUE) {
+        pthread_mutex_lock(&app.state_mutex);
+        gboolean cancelled = app.is_quitting || (gen_id != app.generation_id);
+        pthread_mutex_unlock(&app.state_mutex);
+        if (cancelled) {
+            break;
+        }
+        if (app.active_ffmpeg_count < app.max_ffmpeg_count) {
+            app.active_ffmpeg_count++;
+            acquired = TRUE;
+            break;
+        }
+        gint64 end_time = g_get_monotonic_time() + 50000;
+        g_cond_wait_until(&app.ffmpeg_cond, &app.ffmpeg_mutex, end_time);
+    }
+    g_mutex_unlock(&app.ffmpeg_mutex);
+    return acquired;
+}
+
+static void release_ffmpeg_slot(void) {
+    g_mutex_lock(&app.ffmpeg_mutex);
+    if (app.active_ffmpeg_count > 0) {
+        app.active_ffmpeg_count--;
+    }
+    g_cond_signal(&app.ffmpeg_cond);
+    g_mutex_unlock(&app.ffmpeg_mutex);
+}
+
+static GdkPixbuf *get_heavy_thumbnail(const char *full_path, int size, guint gen_id) {
     if (!full_path || g_str_has_prefix(full_path, "trash:///")) return NULL;
     GdkPixbuf *pix = NULL;
     char *resolved_path = realpath(full_path, NULL);
@@ -2200,9 +2237,10 @@ static GdkPixbuf *get_heavy_thumbnail(const char *full_path, int size) {
         goffset src_file_size = 0;
         gboolean is_svg_file = ext && (g_ascii_strcasecmp(ext, ".svg") == 0);
         if (is_mp3 || is_video) {
-            if (g_atomic_int_get(&app.active_ffmpeg_count) < 2) {
-                g_atomic_int_inc(&app.active_ffmpeg_count);
-                char *tmp_img = g_strdup_printf("/tmp/fm_cover_%u.jpg", g_random_int());
+            if (acquire_ffmpeg_slot(gen_id)) {
+                static gint tmp_counter = 0;
+                gint tid = g_atomic_int_add(&tmp_counter, 1);
+                char *tmp_img = g_strdup_printf("/tmp/fm_cover_%ld_%d_%u.jpg", (long)getpid(), tid, g_random_int());
                 gint exit_status = -1;
                 if (is_mp3) {
                     char *argv[] = { "ffmpeg", "-y", "-i", (char *)full_path, "-an", "-vcodec", "copy", tmp_img, NULL };
@@ -2220,10 +2258,19 @@ static GdkPixbuf *get_heavy_thumbnail(const char *full_path, int size) {
                         pix = gdk_pixbuf_new_from_file_at_scale(tmp_img, size, size, TRUE, NULL);
                         g_mutex_unlock(&app.pixbuf_mutex);
                     }
+                    if (!pix) {
+                        char *argv0[] = { "ffmpeg", "-y", "-ss", "00:00:00", "-i", (char *)full_path, "-vframes", "1", tmp_img, NULL };
+                        if (g_spawn_sync(NULL, argv0, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                                         NULL, NULL, NULL, NULL, &exit_status, NULL) && exit_status == 0) {
+                            g_mutex_lock(&app.pixbuf_mutex);
+                            pix = gdk_pixbuf_new_from_file_at_scale(tmp_img, size, size, TRUE, NULL);
+                            g_mutex_unlock(&app.pixbuf_mutex);
+                        }
+                    }
                 }
                 unlink(tmp_img);
                 g_free(tmp_img);
-                g_atomic_int_dec_and_test(&app.active_ffmpeg_count);
+                release_ffmpeg_slot();
             }
         } else {
             struct stat st;
@@ -2360,7 +2407,7 @@ static void thumbnail_worker_thread(gpointer data, gpointer user_data) {
     pthread_mutex_unlock(&app.state_mutex);
 
     if (!quitting && task->gen_id == current_gen) {
-        GdkPixbuf *pix = get_heavy_thumbnail(task->full_path, task->icon_size);
+        GdkPixbuf *pix = get_heavy_thumbnail(task->full_path, task->icon_size, task->gen_id);
 
         pthread_mutex_lock(&app.state_mutex);
         guint latest_gen = app.generation_id;
@@ -7778,6 +7825,9 @@ static gboolean on_main_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) 
 static void on_main_window_destroy(GtkWidget *w, gpointer data) {
     (void)w; (void)data;
     app.is_quitting = TRUE;
+    g_mutex_lock(&app.ffmpeg_mutex);
+    g_cond_broadcast(&app.ffmpeg_cond);
+    g_mutex_unlock(&app.ffmpeg_mutex);
     cancel_dir_load();
     cancel_status_dir_scan();
     if (app.dir_monitor_debounce_id > 0) {
@@ -8135,46 +8185,46 @@ static gboolean on_dmenu_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data)
 static void fm_apply_theme_css(void) {
     static const char *css =
         "window, dialog, messagedialog, .background {"
-        "  background-color: #191c20;"
+        "  background-color: #151a22;"
         "  color: #dcd5c9;"
         "  border: none;"
         "  border-radius: 0px;"
         "}"
         "headerbar, toolbar, .toolbar, statusbar, actionbar, .action-bar {"
-        "  background-color: #202429;"
+        "  background-color: #1b212b;"
         "  background-image: none;"
         "  color: #dcd5c9;"
-        "  border-color: #333a42;"
+        "  border-color: #2f3949;"
         "  box-shadow: none;"
         "}"
         "headerbar {"
-        "  border-bottom: 1px solid #333a42;"
+        "  border-bottom: 1px solid #2f3949;"
         "}"
         "statusbar, .statusbar {"
-        "  border-top: 1px solid #333a42;"
+        "  border-top: 1px solid #2f3949;"
         "  color: #9c9288;"
         "  font-size: 12px;"
         "}"
         "paned > separator {"
-        "  background-color: #333a42;"
+        "  background-color: #2f3949;"
         "  min-width: 1px;"
         "  min-height: 1px;"
         "}"
         "separator {"
-        "  background-color: #333a42;"
+        "  background-color: #2f3949;"
         "  min-width: 1px;"
         "  min-height: 1px;"
         "}"
         "scrolledwindow, viewport, frame > border {"
-        "  background-color: #191c20;"
-        "  border-color: #333a42;"
+        "  background-color: #151a22;"
+        "  border-color: #2f3949;"
         "}"
         "treeview, treeview.view, iconview, iconview.view, list, .view {"
-        "  background-color: #191c20;"
+        "  background-color: #151a22;"
         "  color: #dcd5c9;"
         "}"
         "treeview.view:hover, iconview.view:hover, row:hover {"
-        "  background-color: #252a30;"
+        "  background-color: #202733;"
         "  color: #f0ebe2;"
         "}"
         "treeview.view:selected, treeview.view:selected:focus,"
@@ -8186,17 +8236,17 @@ static void fm_apply_theme_css(void) {
         "  border-color: #d87a7a;"
         "}"
         "treeview header button {"
-        "  background-color: #202429;"
+        "  background-color: #1b212b;"
         "  background-image: none;"
         "  color: #9c9288;"
         "  border: none;"
-        "  border-right: 1px solid #333a42;"
-        "  border-bottom: 1px solid #333a42;"
+        "  border-right: 1px solid #2f3949;"
+        "  border-bottom: 1px solid #2f3949;"
         "  padding: 5px 8px;"
         "  box-shadow: none;"
         "}"
         "treeview header button:hover {"
-        "  background-color: #2a3037;"
+        "  background-color: #262e3c;"
         "  color: #dcd5c9;"
         "}"
         "rubberband, .rubberband {"
@@ -8204,10 +8254,10 @@ static void fm_apply_theme_css(void) {
         "  border: 1px solid #d87a7a;"
         "}"
         "button {"
-        "  background-color: #272c33;"
+        "  background-color: #222936;"
         "  background-image: none;"
         "  color: #dcd5c9;"
-        "  border: 1px solid #333a42;"
+        "  border: 1px solid #2f3949;"
         "  border-radius: 6px;"
         "  box-shadow: none;"
         "}"
@@ -8222,17 +8272,17 @@ static void fm_apply_theme_css(void) {
         "  color: #f3ece2;"
         "}"
         "button:disabled {"
-        "  background-color: #1c2024;"
+        "  background-color: #181e27;"
         "  color: #6d6660;"
-        "  border-color: #2b3138;"
+        "  border-color: #27303e;"
         "}"
         "button.flat {"
         "  background-color: transparent;"
         "  border-color: transparent;"
         "}"
         "button.flat:hover {"
-        "  background-color: #292e35;"
-        "  border-color: #333a42;"
+        "  background-color: #242c39;"
+        "  border-color: #2f3949;"
         "}"
         "button.flat:active, button.flat:checked {"
         "  background-color: #3b2c2b;"
@@ -8254,26 +8304,26 @@ static void fm_apply_theme_css(void) {
         "  color: #f3dede;"
         "}"
         "entry {"
-        "  background-color: #202429;"
+        "  background-color: #1b212b;"
         "  background-image: none;"
         "  color: #dcd5c9;"
         "  caret-color: #d87a7a;"
-        "  border: 1px solid #333a42;"
+        "  border: 1px solid #2f3949;"
         "  border-radius: 6px;"
         "  box-shadow: none;"
         "}"
         "entry:focus {"
         "  border-color: #d87a7a;"
-        "  background-color: #23282e;"
+        "  background-color: #1e2530;"
         "}"
         "entry selection, label selection, textview text selection {"
         "  background-color: #d87a7a;"
         "  color: #1f1c1b;"
         "}"
         "menu, .menu, .csd menu, popover, .popover {"
-        "  background-color: #202429;"
+        "  background-color: #1b212b;"
         "  color: #dcd5c9;"
-        "  border: 1px solid #333a42;"
+        "  border: 1px solid #2f3949;"
         "  border-radius: 8px;"
         "  padding: 4px;"
         "}"
@@ -8290,7 +8340,7 @@ static void fm_apply_theme_css(void) {
         "  color: #6d6660;"
         "}"
         "menu separator {"
-        "  background-color: #333a42;"
+        "  background-color: #2f3949;"
         "  margin: 4px 6px;"
         "}"
         "scrollbar {"
@@ -8302,7 +8352,7 @@ static void fm_apply_theme_css(void) {
         "  border: none;"
         "}"
         "scrollbar slider {"
-        "  background-color: #3d454f;"
+        "  background-color: #394557;"
         "  border-radius: 999px;"
         "  min-width: 6px;"
         "  min-height: 6px;"
@@ -8315,8 +8365,8 @@ static void fm_apply_theme_css(void) {
         "  background-color: #d87a7a;"
         "}"
         "notebook > header {"
-        "  background-color: #202429;"
-        "  border-bottom: 1px solid #333a42;"
+        "  background-color: #1b212b;"
+        "  border-bottom: 1px solid #2f3949;"
         "}"
         "notebook > header tab {"
         "  background-color: transparent;"
@@ -8327,7 +8377,7 @@ static void fm_apply_theme_css(void) {
         "}"
         "notebook > header tab:hover {"
         "  color: #dcd5c9;"
-        "  background-color: #252a30;"
+        "  background-color: #202733;"
         "}"
         "notebook > header tab:checked {"
         "  color: #dcd5c9;"
@@ -8335,10 +8385,10 @@ static void fm_apply_theme_css(void) {
         "  background-color: #2b2727;"
         "}"
         "notebook > stack {"
-        "  background-color: #191c20;"
+        "  background-color: #151a22;"
         "}"
         "progressbar trough {"
-        "  background-color: #272c33;"
+        "  background-color: #222936;"
         "  border-radius: 999px;"
         "  min-height: 6px;"
         "}"
@@ -8348,8 +8398,8 @@ static void fm_apply_theme_css(void) {
         "  min-height: 6px;"
         "}"
         "checkbutton check, radiobutton radio {"
-        "  background-color: #202429;"
-        "  border: 1px solid #464f5a;"
+        "  background-color: #1b212b;"
+        "  border: 1px solid #414e62;"
         "}"
         "checkbutton check:checked, radiobutton radio:checked {"
         "  background-color: #d87a7a;"
@@ -8357,8 +8407,8 @@ static void fm_apply_theme_css(void) {
         "  color: #1f1c1b;"
         "}"
         "switch {"
-        "  background-color: #2a3037;"
-        "  border: 1px solid #3d454f;"
+        "  background-color: #262e3c;"
+        "  border: 1px solid #394557;"
         "  border-radius: 999px;"
         "}"
         "switch:checked {"
@@ -8370,9 +8420,9 @@ static void fm_apply_theme_css(void) {
         "  border-radius: 999px;"
         "}"
         "tooltip, tooltip.background {"
-        "  background-color: #202429;"
+        "  background-color: #1b212b;"
         "  color: #dcd5c9;"
-        "  border: 1px solid #333a42;"
+        "  border: 1px solid #2f3949;"
         "  border-radius: 6px;"
         "}"
         "label {"
@@ -8382,15 +8432,15 @@ static void fm_apply_theme_css(void) {
         "  color: #9c9288;"
         "}"
         "textview, textview text {"
-        "  background-color: #191c20;"
+        "  background-color: #151a22;"
         "  color: #dcd5c9;"
         "}"
         "combobox button {"
-        "  background-color: #272c33;"
+        "  background-color: #222936;"
         "  color: #dcd5c9;"
-        "  border: 1px solid #333a42;"
+        "  border: 1px solid #2f3949;"
         "}"
-        "headerbar button.titlebutton, .titlebar button.titlebutton {  background-color: transparent;  background-image: none;  border: none;  border-radius: 999px;  box-shadow: none;  color: #dcd5c9;  min-width: 24px;  min-height: 24px;  padding: 0px;  margin: 0px 2px;}""headerbar button.titlebutton:hover, .titlebar button.titlebutton:hover {  background-color: #2f353d;  border: none;  color: #f2f4f8;}""headerbar button.titlebutton.close, .titlebar button.titlebutton.close {  color: #dcd5c9;  background-color: transparent;  border: none;}""headerbar button.titlebutton.close:hover, .titlebar button.titlebutton.close:hover {  background-color: #d87a7a;  color: #191c20;}""headerbar button.titlebutton image, .titlebar button.titlebutton image {  color: inherit;  -gtk-icon-shadow: none;}""infobar > revealer > box {"
+        "headerbar button.titlebutton, .titlebar button.titlebutton {  background-color: transparent;  background-image: none;  border: none;  border-radius: 999px;  box-shadow: none;  color: #dcd5c9;  min-width: 24px;  min-height: 24px;  padding: 0px;  margin: 0px 2px;}""headerbar button.titlebutton:hover, .titlebar button.titlebutton:hover {  background-color: #2b3544;  border: none;  color: #f2f4f8;}""headerbar button.titlebutton.close, .titlebar button.titlebutton.close {  color: #dcd5c9;  background-color: transparent;  border: none;}""headerbar button.titlebutton.close:hover, .titlebar button.titlebutton.close:hover {  background-color: #d87a7a;  color: #151a22;}""headerbar button.titlebutton image, .titlebar button.titlebutton image {  color: inherit;  -gtk-icon-shadow: none;}""infobar > revealer > box {"
         "  background-color: #3b2c2b;"
         "  color: #dcd5c9;"
         "  border-bottom: 1px solid #d87a7a;"
@@ -8407,7 +8457,7 @@ static void fm_apply_theme_css(void) {
 static void dmenu_apply_css(void) {
     static const char *css =
         "#dmenu-window {"
-        "  background-color: #191c20;"
+        "  background-color: #151a22;"
         "  border: none;"
         "  border-radius: 0px;"
         "}"
@@ -8417,9 +8467,9 @@ static void dmenu_apply_css(void) {
         "  font-weight: 700;"
         "}"
         "#dmenu-card {"
-        "  background-color: #202429;"
+        "  background-color: #1b212b;"
         "  background-image: none;"
-        "  border: 2px solid #333a42;"
+        "  border: 2px solid #2f3949;"
         "  border-radius: 8px;"
         "  padding: 16px 14px 12px 14px;"
         "  box-shadow: none;"
@@ -8595,11 +8645,14 @@ int main(int argc, char **argv) {
 
     pthread_mutex_init(&app.state_mutex, NULL);
     g_mutex_init(&app.pixbuf_mutex);
+    g_mutex_init(&app.ffmpeg_mutex);
+    g_cond_init(&app.ffmpeg_cond);
 
     app.thumb_result_queue = g_async_queue_new_full((GDestroyNotify)free_thumbnail_result);
     guint n_workers = g_get_num_processors();
     if (n_workers < 4) n_workers = 4;
     if (n_workers > 8) n_workers = 8;
+    app.max_ffmpeg_count = (n_workers >= 6) ? 3 : 2;
     app.thread_pool = g_thread_pool_new(thumbnail_worker_thread, NULL, (gint)n_workers, FALSE, NULL);
 
     fm_apply_theme_css();
@@ -8620,7 +8673,7 @@ int main(int argc, char **argv) {
     }
 
     if (app.thread_pool) {
-        g_thread_pool_free(app.thread_pool, TRUE, FALSE);
+        g_thread_pool_free(app.thread_pool, TRUE, TRUE);
     }
 
     if (app.row_idx_map) {
@@ -8661,6 +8714,8 @@ int main(int argc, char **argv) {
     g_free(app.cached_free_space_str);
 
     g_list_free_full(app.current_entries, free_dir_entry_item);
+    g_cond_clear(&app.ffmpeg_cond);
+    g_mutex_clear(&app.ffmpeg_mutex);
     g_mutex_clear(&app.pixbuf_mutex);
     pthread_mutex_destroy(&app.state_mutex);
 
