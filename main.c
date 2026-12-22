@@ -8636,7 +8636,7 @@ int main(int argc, char **argv) {
 
     GtkSettings *settings = gtk_settings_get_default();
     if (settings) {
-        g_object_set(settings, "gtk-application-prefer-dark-theme", FALSE, NULL);
+        g_object_set(settings, "gtk-application-prefer-dark-theme", TRUE, NULL);
     }
 
     if (dmenu_mode) {
