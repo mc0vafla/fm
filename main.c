@@ -4925,6 +4925,50 @@ static gboolean on_sidebar_button_press(GtkWidget *widget, GdkEventButton *ev, g
     return FALSE;
 }
 
+static gboolean bookmark_line_matches_uri(const char *line, const char *uri) {
+    if (!line || !uri || !*uri) return FALSE;
+    size_t ulen = strlen(uri);
+    if (strncmp(line, uri, ulen) != 0) return FALSE;
+    return line[ulen] == '\0' || line[ulen] == ' ' || line[ulen] == '\t' || line[ulen] == '\r';
+}
+
+static gboolean reload_bookmarks_idle(gpointer data) {
+    (void)data;
+    if (!app.is_quitting) {
+        load_bookmarks();
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void clear_bookmark_drop_classes(GtkWidget *widget) {
+    if (!widget || !GTK_IS_WIDGET(widget)) return;
+    GtkStyleContext *sc = gtk_widget_get_style_context(widget);
+    gtk_style_context_remove_class(sc, "bm-drop-before");
+    gtk_style_context_remove_class(sc, "bm-drop-after");
+}
+
+static gboolean on_bookmark_drag_motion(GtkWidget *widget, GdkDragContext *context, gint x, gint y, guint time, gpointer data) {
+    (void)x; (void)data;
+    GtkAllocation alloc;
+    gtk_widget_get_allocation(widget, &alloc);
+    gboolean insert_after = (y > alloc.height / 2);
+    GtkStyleContext *sc = gtk_widget_get_style_context(widget);
+    if (insert_after) {
+        gtk_style_context_remove_class(sc, "bm-drop-before");
+        gtk_style_context_add_class(sc, "bm-drop-after");
+    } else {
+        gtk_style_context_remove_class(sc, "bm-drop-after");
+        gtk_style_context_add_class(sc, "bm-drop-before");
+    }
+    gdk_drag_status(context, GDK_ACTION_MOVE, time);
+    return TRUE;
+}
+
+static void on_bookmark_drag_leave(GtkWidget *widget, GdkDragContext *context, guint time, gpointer data) {
+    (void)context; (void)time; (void)data;
+    clear_bookmark_drop_classes(widget);
+}
+
 static void on_bookmark_drag_data_get(GtkWidget *widget, GdkDragContext *context, GtkSelectionData *selection_data, guint info, guint time, gpointer data) {
     (void)context; (void)info; (void)time;
     SidebarCtx *ctx = data;
@@ -4937,11 +4981,23 @@ static void on_bookmark_drag_data_get(GtkWidget *widget, GdkDragContext *context
 }
 
 static void on_bookmark_drag_data_received(GtkWidget *widget, GdkDragContext *context, gint x, gint y, GtkSelectionData *selection_data, guint info, guint time, gpointer data) {
-    (void)context; (void)info; (void)time; (void)x;
-    const guchar *src_data = gtk_selection_data_get_data(selection_data);
-    if (!src_data) return;
+    (void)info; (void)x;
+    clear_bookmark_drop_classes(widget);
+
+    const guchar *src_raw = gtk_selection_data_get_data(selection_data);
+    gint src_len = gtk_selection_data_get_length(selection_data);
     SidebarCtx *target_ctx = data;
-    if (!target_ctx || !target_ctx->path) return;
+    if (!src_raw || src_len <= 0 || !target_ctx || !target_ctx->path) {
+        gtk_drag_finish(context, FALSE, FALSE, time);
+        return;
+    }
+
+    char *src_path = g_strndup((const char *)src_raw, (gsize)src_len);
+    if (g_strcmp0(src_path, target_ctx->path) == 0) {
+        g_free(src_path);
+        gtk_drag_finish(context, TRUE, FALSE, time);
+        return;
+    }
 
     GtkAllocation alloc;
     gtk_widget_get_allocation(widget, &alloc);
@@ -4953,20 +5009,23 @@ static void on_bookmark_drag_data_received(GtkWidget *widget, GdkDragContext *co
         bm_path = g_build_filename(g_get_home_dir(), ".gtk-bookmarks", NULL);
     }
 
+    gboolean ok = FALSE;
     char *content = NULL;
     if (g_file_get_contents(bm_path, &content, NULL, NULL)) {
         char **lines = g_strsplit(content, "\n", -1);
         GPtrArray *new_lines = g_ptr_array_new_with_free_func(g_free);
-        char *src_uri = g_filename_to_uri((const char *)src_data, NULL, NULL);
+        char *src_uri = g_filename_to_uri(src_path, NULL, NULL);
         char *target_uri = g_filename_to_uri(target_ctx->path, NULL, NULL);
 
         char *moved_line = NULL;
         for (int i = 0; lines[i] != NULL; i++) {
-            if (lines[i][0] == '\0') continue;
-            if (src_uri && g_str_has_prefix(lines[i], src_uri)) {
-                moved_line = g_strdup(lines[i]);
+            char *line = lines[i];
+            g_strchomp(line);
+            if (line[0] == '\0') continue;
+            if (!moved_line && src_uri && bookmark_line_matches_uri(line, src_uri)) {
+                moved_line = g_strdup(line);
             } else {
-                g_ptr_array_add(new_lines, g_strdup(lines[i]));
+                g_ptr_array_add(new_lines, g_strdup(line));
             }
         }
 
@@ -4975,7 +5034,7 @@ static void on_bookmark_drag_data_received(GtkWidget *widget, GdkDragContext *co
             gboolean inserted = FALSE;
             for (guint i = 0; i < new_lines->len; i++) {
                 char *l = g_ptr_array_index(new_lines, i);
-                if (!inserted && target_uri && g_str_has_prefix(l, target_uri)) {
+                if (!inserted && target_uri && bookmark_line_matches_uri(l, target_uri)) {
                     if (!insert_after) {
                         g_ptr_array_add(final_lines, g_strdup(moved_line));
                         inserted = TRUE;
@@ -4990,16 +5049,20 @@ static void on_bookmark_drag_data_received(GtkWidget *widget, GdkDragContext *co
                 }
             }
             if (!inserted) {
-                g_ptr_array_add(final_lines, g_strdup(moved_line));
+                if (insert_after) {
+                    g_ptr_array_add(final_lines, g_strdup(moved_line));
+                } else {
+                    g_ptr_array_insert(final_lines, 0, g_strdup(moved_line));
+                }
             }
 
-            FILE *fp = fopen(bm_path, "w");
-            if (fp) {
-                for (guint i = 0; i < final_lines->len; i++) {
-                    fprintf(fp, "%s\n", (char *)g_ptr_array_index(final_lines, i));
-                }
-                fclose(fp);
+            GString *out = g_string_new("");
+            for (guint i = 0; i < final_lines->len; i++) {
+                g_string_append(out, (char *)g_ptr_array_index(final_lines, i));
+                g_string_append_c(out, '\n');
             }
+            ok = g_file_set_contents(bm_path, out->str, (gssize)out->len, NULL);
+            g_string_free(out, TRUE);
             g_ptr_array_free(final_lines, TRUE);
             g_free(moved_line);
         }
@@ -5009,9 +5072,13 @@ static void on_bookmark_drag_data_received(GtkWidget *widget, GdkDragContext *co
         g_ptr_array_free(new_lines, TRUE);
         g_strfreev(lines);
         g_free(content);
-        load_bookmarks();
+        if (ok) {
+            g_idle_add(reload_bookmarks_idle, NULL);
+        }
     }
+    g_free(src_path);
     g_free(bm_path);
+    gtk_drag_finish(context, ok, FALSE, time);
 }
 
 static void add_sidebar_item(const char *label, const char *path, const char *icon_name, gboolean is_trash, gboolean is_mount, GMount *mount) {
@@ -5056,7 +5123,9 @@ static void add_sidebar_item(const char *label, const char *path, const char *ic
     if (path && !is_trash && !is_mount) {
         static GtkTargetEntry targets[] = { { (gchar *) "STRING", 0, 0 } };
         gtk_drag_source_set(btn, GDK_BUTTON1_MASK, targets, 1, GDK_ACTION_MOVE);
-        gtk_drag_dest_set(btn, GTK_DEST_DEFAULT_HIGHLIGHT | GTK_DEST_DEFAULT_ALL, targets, 1, GDK_ACTION_MOVE);
+        gtk_drag_dest_set(btn, GTK_DEST_DEFAULT_DROP, targets, 1, GDK_ACTION_MOVE);
+        g_signal_connect(btn, "drag-motion", G_CALLBACK(on_bookmark_drag_motion), ctx);
+        g_signal_connect(btn, "drag-leave", G_CALLBACK(on_bookmark_drag_leave), ctx);
         g_signal_connect(btn, "drag-data-get", G_CALLBACK(on_bookmark_drag_data_get), ctx);
         g_signal_connect(btn, "drag-data-received", G_CALLBACK(on_bookmark_drag_data_received), ctx);
     }
@@ -5898,6 +5967,12 @@ static void fm_apply_theme_css(void) {
         "treeview header button:hover {"
         "  background-color: #30383e;"
         "  color: #dcd5c9;"
+        "}"
+        "button.bm-drop-before {"
+        "  box-shadow: inset 0 2px 0 0 #d87a7a;"
+        "}"
+        "button.bm-drop-after {"
+        "  box-shadow: inset 0 -2px 0 0 #d87a7a;"
         "}"
         "rubberband, .rubberband {"
         "  background-color: rgba(216, 122, 122, 0.16);"
