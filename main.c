@@ -8058,6 +8058,75 @@ static gboolean on_dmenu_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data)
     return FALSE;
 }
 
+static void dmenu_apply_css(void) {
+    static const char *css =
+        "#dmenu-window {"
+        "  background-color: #15161b;"
+        "  border: 1px solid #2f3340;"
+        "  border-radius: 12px;"
+        "}"
+        "#dmenu-title {"
+        "  color: #f2f4f8;"
+        "  font-size: 15px;"
+        "  font-weight: 700;"
+        "}"
+        "#dmenu-badge {"
+        "  color: #9ba3b4;"
+        "  background-color: #20232d;"
+        "  border-radius: 999px;"
+        "  padding: 2px 9px;"
+        "  font-size: 11px;"
+        "  font-weight: 600;"
+        "}"
+        "#dmenu-entry {"
+        "  background-color: #1d2028;"
+        "  color: #f2f4f8;"
+        "  caret-color: #6ea0ff;"
+        "  border: 1px solid #303647;"
+        "  border-radius: 8px;"
+        "  padding: 7px 11px;"
+        "  font-size: 13px;"
+        "  box-shadow: none;"
+        "}"
+        "#dmenu-entry:focus {"
+        "  border-color: #5b8af5;"
+        "  background-color: #20242e;"
+        "}"
+        "#dmenu-scroll {"
+        "  background-color: transparent;"
+        "  border: none;"
+        "}"
+        "#dmenu-list {"
+        "  background-color: transparent;"
+        "  color: #d7dce6;"
+        "  font-size: 13px;"
+        "  font-weight: 500;"
+        "}"
+        "#dmenu-list:selected {"
+        "  background-color: #283b60;"
+        "  color: #f6f9ff;"
+        "  border-radius: 7px;"
+        "}"
+        "#dmenu-list:hover {"
+        "  background-color: #222633;"
+        "}"
+        "#dmenu-sep {"
+        "  background-color: #262a36;"
+        "  min-height: 1px;"
+        "}"
+        "#dmenu-hint {"
+        "  color: #778094;"
+        "  font-size: 11px;"
+        "}";
+    GtkCssProvider *provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(provider, css, -1, NULL);
+    GdkScreen *screen = gdk_screen_get_default();
+    if (screen) {
+        gtk_style_context_add_provider_for_screen(screen, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    g_object_unref(provider);
+}
+
 static int run_dmenu_mode(const char *prompt) {
     GPtrArray *items = g_ptr_array_new_with_free_func(g_free);
     char *line = NULL;
@@ -8078,39 +8147,88 @@ static int run_dmenu_mode(const char *prompt) {
         return 1;
     }
 
+    g_set_prgname("fm-dmenu");
+    dmenu_apply_css();
+
     DmenuCtx ctx = {0};
     ctx.items = items;
 
     const char *title = (prompt && prompt[0]) ? prompt : "Select";
-    ctx.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_title(GTK_WINDOW(ctx.window), title);
-    gtk_window_set_position(GTK_WINDOW(ctx.window), GTK_WIN_POS_CENTER);
-    gtk_window_set_default_size(GTK_WINDOW(ctx.window), 520, 320);
-    gtk_window_set_keep_above(GTK_WINDOW(ctx.window), TRUE);
+    int visible_rows = (int)items->len;
+    if (visible_rows < 2) visible_rows = 2;
+    if (visible_rows > 7) visible_rows = 7;
+    int win_h = 128 + visible_rows * 40;
 
-    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-    gtk_container_set_border_width(GTK_CONTAINER(vbox), 10);
+    ctx.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_widget_set_name(ctx.window, "dmenu-window");
+    gtk_window_set_title(GTK_WINDOW(ctx.window), title);
+    gtk_window_set_type_hint(GTK_WINDOW(ctx.window), GDK_WINDOW_TYPE_HINT_DIALOG);
+    gtk_window_set_decorated(GTK_WINDOW(ctx.window), FALSE);
+    gtk_window_set_resizable(GTK_WINDOW(ctx.window), FALSE);
+    gtk_window_set_position(GTK_WINDOW(ctx.window), GTK_WIN_POS_CENTER);
+    gtk_window_set_default_size(GTK_WINDOW(ctx.window), 440, win_h);
+    gtk_widget_set_size_request(ctx.window, 440, win_h);
+    gtk_window_set_keep_above(GTK_WINDOW(ctx.window), TRUE);
+    gtk_window_set_skip_taskbar_hint(GTK_WINDOW(ctx.window), TRUE);
+
+    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(vbox, 16);
+    gtk_widget_set_margin_end(vbox, 16);
+    gtk_widget_set_margin_top(vbox, 14);
+    gtk_widget_set_margin_bottom(vbox, 12);
     gtk_container_add(GTK_CONTAINER(ctx.window), vbox);
 
+    GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *title_lbl = gtk_label_new(title);
+    gtk_widget_set_name(title_lbl, "dmenu-title");
+    gtk_label_set_xalign(GTK_LABEL(title_lbl), 0.0f);
+    gtk_box_pack_start(GTK_BOX(header), title_lbl, TRUE, TRUE, 0);
+
+    char badge_txt[32];
+    g_snprintf(badge_txt, sizeof(badge_txt), "%u", items->len);
+    GtkWidget *badge_lbl = gtk_label_new(badge_txt);
+    gtk_widget_set_name(badge_lbl, "dmenu-badge");
+    gtk_box_pack_end(GTK_BOX(header), badge_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(vbox), header, FALSE, FALSE, 0);
+
     ctx.entry = gtk_search_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(ctx.entry), title);
+    gtk_widget_set_name(ctx.entry, "dmenu-entry");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(ctx.entry), "Filter...");
     gtk_box_pack_start(GTK_BOX(vbox), ctx.entry, FALSE, FALSE, 0);
 
     ctx.store = gtk_list_store_new(DMENU_NUM_COLS, G_TYPE_STRING, G_TYPE_STRING);
     ctx.tree_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(ctx.store));
+    gtk_widget_set_name(ctx.tree_view, "dmenu-list");
     gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(ctx.tree_view), FALSE);
     gtk_tree_view_set_enable_search(GTK_TREE_VIEW(ctx.tree_view), FALSE);
+    gtk_tree_view_set_hover_selection(GTK_TREE_VIEW(ctx.tree_view), TRUE);
+    gtk_tree_view_set_activate_on_single_click(GTK_TREE_VIEW(ctx.tree_view), FALSE);
 
     GtkCellRenderer *renderer = gtk_cell_renderer_text_new();
-    g_object_set(renderer, "ellipsize", PANGO_ELLIPSIZE_END, NULL);
+    g_object_set(renderer,
+                 "ellipsize", PANGO_ELLIPSIZE_END,
+                 "xpad", 12,
+                 "ypad", 9,
+                 NULL);
     GtkTreeViewColumn *col = gtk_tree_view_column_new_with_attributes("Item", renderer, "markup", DMENU_COL_MARKUP, NULL);
     gtk_tree_view_column_set_expand(col, TRUE);
     gtk_tree_view_append_column(GTK_TREE_VIEW(ctx.tree_view), col);
 
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_name(scroll, "dmenu-scroll");
+    gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scroll), GTK_SHADOW_NONE);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_container_add(GTK_CONTAINER(scroll), ctx.tree_view);
     gtk_box_pack_start(GTK_BOX(vbox), scroll, TRUE, TRUE, 0);
+
+    GtkWidget *sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_widget_set_name(sep, "dmenu-sep");
+    gtk_box_pack_start(GTK_BOX(vbox), sep, FALSE, FALSE, 0);
+
+    GtkWidget *hint = gtk_label_new("↑↓ Navigate   ·   Enter Select   ·   Esc Cancel");
+    gtk_widget_set_name(hint, "dmenu-hint");
+    gtk_label_set_xalign(GTK_LABEL(hint), 0.5f);
+    gtk_box_pack_start(GTK_BOX(vbox), hint, FALSE, FALSE, 0);
 
     g_signal_connect(ctx.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
     g_signal_connect(ctx.window, "key-press-event", G_CALLBACK(on_dmenu_key_press), &ctx);
