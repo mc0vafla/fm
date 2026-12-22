@@ -187,6 +187,10 @@ typedef struct {
     guint bookmarks_gen;
     char *startup_dir;
 
+    char typeahead_buf[256];
+    guint typeahead_timeout_id;
+    gboolean typeahead_active;
+
     gboolean is_quitting;
     pthread_mutex_t state_mutex;
 } AppState;
@@ -206,6 +210,7 @@ static void open_custom_actions_dialog(void);
 static void load_bookmarks(void);
 static void switch_view_mode(ViewMode mode);
 static void update_status_bar_info(void);
+static void clear_typeahead(gboolean restore_status);
 static void save_config(void);
 static void open_file_or_binary(const char *path);
 static void open_currently_selected(void);
@@ -607,6 +612,7 @@ static gpointer status_free_space_worker(gpointer data) {
 
 static void update_status_bar_info(void) {
     if (app.is_quitting || !app.window || !gtk_widget_get_realized(app.window)) return;
+    if (app.typeahead_active) return;
     cancel_status_dir_scan();
 
     int items_count = app.list_store && GTK_IS_TREE_MODEL(app.list_store) ? gtk_tree_model_iter_n_children(GTK_TREE_MODEL(app.list_store), NULL) : 0;
@@ -1260,6 +1266,7 @@ static gpointer dir_load_worker_thread(gpointer data) {
 static void refresh_dir(void) {
     if (app.is_quitting || !app.current_dir || !app.list_store) return;
 
+    clear_typeahead(FALSE);
     cancel_dir_load();
     setup_dir_monitor(NULL);
     app.dir_load_cancellable = g_cancellable_new();
@@ -5432,8 +5439,76 @@ static void on_path_activate(GtkEntry *entry, gpointer data) {
     }
 }
 
+static void clear_typeahead(gboolean restore_status) {
+    if (app.typeahead_timeout_id > 0) {
+        g_source_remove(app.typeahead_timeout_id);
+        app.typeahead_timeout_id = 0;
+    }
+    if (app.typeahead_active || app.typeahead_buf[0] != ' ') {
+        app.typeahead_active = FALSE;
+        app.typeahead_buf[0] = ' ';
+        if (restore_status) {
+            update_status_bar_info();
+        }
+    }
+}
+
+static gboolean typeahead_timeout_cb(gpointer data) {
+    (void)data;
+    app.typeahead_timeout_id = 0;
+    clear_typeahead(TRUE);
+    return G_SOURCE_REMOVE;
+}
+
+static void typeahead_schedule_timeout(void) {
+    if (app.typeahead_timeout_id > 0) {
+        g_source_remove(app.typeahead_timeout_id);
+    }
+    app.typeahead_timeout_id = g_timeout_add(1800, typeahead_timeout_cb, NULL);
+}
+
+static const char *typeahead_find_match(const char *query) {
+    if (!query || !*query || !app.current_entries) return NULL;
+    char *cf_query = g_utf8_casefold(query, -1);
+    if (!cf_query) return NULL;
+
+    const char *prefix_match = NULL;
+    const char *substr_match = NULL;
+
+    for (GList *l = app.current_entries; l != NULL; l = l->next) {
+        DirEntryItem *it = (DirEntryItem *)l->data;
+        if (!it || !it->name || !it->full_path) continue;
+        char *cf_name = g_utf8_casefold(it->name, -1);
+        if (!cf_name) continue;
+        if (g_str_has_prefix(cf_name, cf_query)) {
+            prefix_match = it->full_path;
+            g_free(cf_name);
+            break;
+        }
+        if (!substr_match && strstr(cf_name, cf_query) != NULL) {
+            substr_match = it->full_path;
+        }
+        g_free(cf_name);
+    }
+
+    g_free(cf_query);
+    return prefix_match ? prefix_match : substr_match;
+}
+
+static void typeahead_apply_and_select(void) {
+    cancel_status_dir_scan();
+    const char *match = typeahead_find_match(app.typeahead_buf);
+    if (match) {
+        select_path_in_current_view(match);
+        set_status("Search: %s", app.typeahead_buf);
+    } else {
+        set_status("Search: %s (no match)", app.typeahead_buf);
+    }
+}
+
 static void start_path_entry_with_text(const char *initial_text) {
     if (!app.path_entry || !GTK_IS_ENTRY(app.path_entry)) return;
+    clear_typeahead(FALSE);
     gtk_widget_grab_focus(app.path_entry);
     gtk_entry_set_text(GTK_ENTRY(app.path_entry), initial_text ? initial_text : "");
     gtk_editable_set_position(GTK_EDITABLE(app.path_entry), -1);
@@ -5493,12 +5568,17 @@ static gboolean on_main_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) 
     }
 
     if (ev->keyval == GDK_KEY_Escape) {
+        if (app.typeahead_active) {
+            clear_typeahead(TRUE);
+            return TRUE;
+        }
         if (clear_selection_if_any()) {
             return TRUE;
         }
     }
 
     if (ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter) {
+        clear_typeahead(FALSE);
         open_currently_selected();
         return TRUE;
     }
@@ -5536,6 +5616,26 @@ static gboolean on_main_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) 
     GdkModifierType mods = ev->state & gtk_accelerator_get_default_mod_mask();
     guint keyval = (ev->keyval >= 0xFF00) ? ev->keyval : gdk_keyval_to_lower(ev->keyval);
 
+    if (app.typeahead_active && ev->keyval == GDK_KEY_BackSpace &&
+        (mods & (GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_SUPER_MASK)) == 0) {
+        gsize len = strlen(app.typeahead_buf);
+        if (len > 0) {
+            char *prev = g_utf8_find_prev_char(app.typeahead_buf, app.typeahead_buf + len);
+            if (prev) {
+                *prev = ' ';
+            } else {
+                app.typeahead_buf[0] = ' ';
+            }
+        }
+        if (app.typeahead_buf[0] == ' ') {
+            clear_typeahead(TRUE);
+        } else {
+            typeahead_schedule_timeout();
+            typeahead_apply_and_select();
+        }
+        return TRUE;
+    }
+
     for (int i = 0; i < ACT_COUNT; i++) {
         if (!app.binds[i].id) continue;
         if (app.binds[i].keyval == keyval && app.binds[i].mods == mods) {
@@ -5556,6 +5656,23 @@ static gboolean on_main_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) 
     if (ev->keyval == GDK_KEY_asciitilde) {
         start_path_entry_with_text("~/");
         return TRUE;
+    }
+
+    guint32 uni = gdk_keyval_to_unicode(ev->keyval);
+    if (uni != 0 && g_unichar_isprint((gunichar)uni)) {
+        char utf8[8];
+        gint n = g_unichar_to_utf8((gunichar)uni, utf8);
+        if (n > 0) {
+            utf8[n] = ' ';
+            gsize cur = strlen(app.typeahead_buf);
+            if (cur + (gsize)n < sizeof(app.typeahead_buf)) {
+                memcpy(app.typeahead_buf + cur, utf8, (gsize)n + 1);
+                app.typeahead_active = TRUE;
+                typeahead_schedule_timeout();
+                typeahead_apply_and_select();
+                return TRUE;
+            }
+        }
     }
 
     return FALSE;
@@ -5580,6 +5697,10 @@ static void on_main_window_destroy(GtkWidget *w, gpointer data) {
     if (app.zoom_debounce_id > 0) {
         g_source_remove(app.zoom_debounce_id);
         app.zoom_debounce_id = 0;
+    }
+    if (app.typeahead_timeout_id > 0) {
+        g_source_remove(app.typeahead_timeout_id);
+        app.typeahead_timeout_id = 0;
     }
     app.window = NULL;
     app.mounts_box = NULL;
