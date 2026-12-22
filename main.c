@@ -2307,6 +2307,26 @@ static void overwrite_prompt_unref(OverwritePromptData *d) {
     }
 }
 
+static void style_dialog_action_area(GtkWidget *dialog) {
+    if (!dialog || !GTK_IS_DIALOG(dialog)) return;
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    GtkWidget *area = gtk_dialog_get_action_area(GTK_DIALOG(dialog));
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    if (!area || !GTK_IS_WIDGET(area)) return;
+    GtkStyleContext *sc = gtk_widget_get_style_context(area);
+    if (sc) {
+        gtk_style_context_remove_class(sc, "linked");
+    }
+    if (GTK_IS_BUTTON_BOX(area)) {
+        gtk_button_box_set_layout(GTK_BUTTON_BOX(area), GTK_BUTTONBOX_END);
+    }
+    if (GTK_IS_BOX(area)) {
+        gtk_box_set_homogeneous(GTK_BOX(area), FALSE);
+        gtk_box_set_spacing(GTK_BOX(area), 8);
+    }
+    gtk_container_set_border_width(GTK_CONTAINER(area), 10);
+}
+
 static gboolean prompt_overwrite_in_main(gpointer user_data) {
     OverwritePromptData *d = user_data;
     g_mutex_lock(&d->mutex);
@@ -2329,6 +2349,7 @@ static gboolean prompt_overwrite_in_main(gpointer user_data) {
         );
         gtk_dialog_add_button(GTK_DIALOG(dialog), "Skip", GTK_RESPONSE_NO);
         gtk_dialog_add_button(GTK_DIALOG(dialog), "Overwrite", GTK_RESPONSE_YES);
+        style_dialog_action_area(dialog);
 
         int response = gtk_dialog_run(GTK_DIALOG(dialog));
         gtk_widget_destroy(dialog);
@@ -2796,6 +2817,7 @@ static char *prompt_text(const char *title, const char *label_txt, const char *i
         "Cancel", GTK_RESPONSE_CANCEL,
         "OK", GTK_RESPONSE_ACCEPT, NULL);
     gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_ACCEPT);
+    style_dialog_action_area(dlg);
 
     GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
     gtk_container_set_border_width(GTK_CONTAINER(content), 12);
@@ -3418,6 +3440,7 @@ static void on_menu_restore_from_trash(GtkMenuItem *item, gpointer data) {
             );
             gtk_dialog_add_button(GTK_DIALOG(dlg), "Skip", GTK_RESPONSE_NO);
             gtk_dialog_add_button(GTK_DIALOG(dlg), "Overwrite", GTK_RESPONSE_YES);
+            style_dialog_action_area(dlg);
             int resp = gtk_dialog_run(GTK_DIALOG(dlg));
             gtk_widget_destroy(dlg);
             g_free(base);
@@ -3537,6 +3560,8 @@ static void on_menu_set_default_app(GtkMenuItem *item, gpointer data) {
 
                 GtkWidget *btn_box = gtk_button_box_new(GTK_ORIENTATION_HORIZONTAL);
                 gtk_button_box_set_layout(GTK_BUTTON_BOX(btn_box), GTK_BUTTONBOX_END);
+                gtk_box_set_spacing(GTK_BOX(btn_box), 8);
+                gtk_widget_set_margin_top(btn_box, 10);
                 GtkWidget *btn_cancel = gtk_button_new_with_label("Cancel");
                 GtkWidget *btn_select = gtk_button_new_with_label("Select");
                 gtk_container_add(GTK_CONTAINER(btn_box), btn_cancel);
@@ -3811,6 +3836,7 @@ static void open_file_properties_dialog(const char *path) {
 
     gtk_box_pack_start(GTK_BOX(content), grid, FALSE, FALSE, 0);
 
+    style_dialog_action_area(dlg);
     gtk_widget_show_all(dlg);
     gtk_dialog_run(GTK_DIALOG(dlg));
     if (prop_size_task) {
@@ -6028,6 +6054,84 @@ static void fm_apply_theme_css(void) {
         "  background-color: #4c2727;"
         "  border-color: #d87a7a;"
         "  color: #f3dede;"
+        "}"
+        "dialog .dialog-action-box, messagedialog .dialog-action-box {"
+        "  background-color: #1c2124;"
+        "  border: none;"
+        "  box-shadow: none;"
+        "}"
+        "dialog .dialog-action-area, messagedialog .dialog-action-area,"
+        "dialog buttonbox, messagedialog buttonbox {"
+        "  background-color: #1c2124;"
+        "  border: none;"
+        "  box-shadow: none;"
+        "  padding: 0px;"
+        "  margin: 0px;"
+        "}"
+        "dialog button, messagedialog button,"
+        "dialog button.text-button, messagedialog button.text-button,"
+        "dialog .dialog-action-area button, messagedialog .dialog-action-area button,"
+        "dialog .dialog-action-area button:first-child, dialog .dialog-action-area button:last-child,"
+        "messagedialog .dialog-action-area button:first-child, messagedialog .dialog-action-area button:last-child,"
+        "dialog buttonbox.linked > button, messagedialog buttonbox.linked > button,"
+        "dialog buttonbox.linked > button:first-child, dialog buttonbox.linked > button:last-child,"
+        "messagedialog buttonbox.linked > button:first-child, messagedialog buttonbox.linked > button:last-child {"
+        "  background-color: #2b3338;"
+        "  background-image: none;"
+        "  color: #dcd5c9;"
+        "  border: 1px solid #374047;"
+        "  border-radius: 6px;"
+        "  box-shadow: none;"
+        "  outline-style: none;"
+        "  padding: 6px 14px;"
+        "  min-height: 0px;"
+        "  margin: 0px;"
+        "}"
+        "dialog button:hover, messagedialog button:hover,"
+        "dialog .dialog-action-area button:hover, messagedialog .dialog-action-area button:hover,"
+        "dialog buttonbox.linked > button:hover, messagedialog buttonbox.linked > button:hover {"
+        "  background-color: #332e2e;"
+        "  background-image: none;"
+        "  border-color: #b46a6a;"
+        "  color: #f0ebe2;"
+        "  box-shadow: none;"
+        "}"
+        "dialog button:focus, messagedialog button:focus,"
+        "dialog .dialog-action-area button:focus, messagedialog .dialog-action-area button:focus {"
+        "  border-color: #b46a6a;"
+        "  box-shadow: none;"
+        "  outline-style: none;"
+        "}"
+        "dialog button:active, dialog button:checked,"
+        "messagedialog button:active, messagedialog button:checked,"
+        "dialog .dialog-action-area button:active, messagedialog .dialog-action-area button:active,"
+        "dialog buttonbox.linked > button:active, messagedialog buttonbox.linked > button:active {"
+        "  background-color: #3b2c2b;"
+        "  background-image: none;"
+        "  border-color: #d87a7a;"
+        "  color: #f3ece2;"
+        "  box-shadow: none;"
+        "}"
+        "dialog button:disabled, messagedialog button:disabled,"
+        "dialog .dialog-action-area button:disabled, messagedialog .dialog-action-area button:disabled {"
+        "  background-color: #1f2528;"
+        "  color: #6d767c;"
+        "  border-color: #2f373c;"
+        "  box-shadow: none;"
+        "}"
+        "dialog button.suggested-action, messagedialog button.suggested-action {"
+        "  background-color: #d87a7a;"
+        "  border-color: #d87a7a;"
+        "  color: #1c2124;"
+        "  font-weight: 600;"
+        "}"
+        "dialog button.destructive-action, messagedialog button.destructive-action {"
+        "  background-color: #4c2727;"
+        "  border-color: #d87a7a;"
+        "  color: #f3dede;"
+        "}"
+        "dialog .dialog-action-area button label, messagedialog .dialog-action-area button label {"
+        "  color: inherit;"
         "}"
         "entry {"
         "  background-color: #23292d;"
