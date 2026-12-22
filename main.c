@@ -200,7 +200,6 @@ static GList *get_selected_paths(void);
 static void refresh_dir(void);
 static void populate_view_from_entries(void);
 static void navigate_to(const char *path, gboolean record_history);
-static void navigate_and_select(const char *dir_path, const char *select_full_path);
 static void execute_action(ActionId act);
 static void open_settings_dialog(void);
 static void open_custom_actions_dialog(void);
@@ -739,29 +738,6 @@ static char *find_latest_in_trash(const char *orig_path) {
     return found_path;
 }
 
-static int compare_dir_entries(gconstpointer a, gconstpointer b) {
-    const DirEntryItem *ea = a;
-    const DirEntryItem *eb = b;
-
-    if (ea->is_dir != eb->is_dir) {
-        return ea->is_dir ? -1 : 1;
-    }
-
-    switch (app.sort_mode) {
-        case SORT_NAME_DESC:
-            return g_utf8_collate(eb->name, ea->name);
-        case SORT_SIZE:
-            if (ea->size != eb->size) return (ea->size > eb->size) ? -1 : 1;
-            return g_utf8_collate(ea->name, eb->name);
-        case SORT_TIME:
-            if (ea->mtime != eb->mtime) return (ea->mtime > eb->mtime) ? -1 : 1;
-            return g_utf8_collate(ea->name, eb->name);
-        case SORT_NAME_ASC:
-        default:
-            return g_utf8_collate(ea->name, eb->name);
-    }
-}
-
 static void free_dir_entry_item(gpointer data) {
     DirEntryItem *item = data;
     if (!item) return;
@@ -1038,26 +1014,6 @@ static void populate_view_from_entries(void) {
     } else {
         if (app.icon_view && GTK_IS_ICON_VIEW(app.icon_view)) {
             gtk_icon_view_set_model(GTK_ICON_VIEW(app.icon_view), model);
-        }
-    }
-
-    if (filtering) {
-        GtkTreeIter first;
-        if (gtk_tree_model_get_iter_first(model, &first)) {
-            GtkTreePath *best_path = gtk_tree_model_get_path(model, &first);
-            if (app.view_mode == VIEW_MODE_LIST && app.tree_view && GTK_IS_TREE_VIEW(app.tree_view)) {
-                GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(app.tree_view));
-                gtk_tree_selection_unselect_all(sel);
-                gtk_tree_selection_select_path(sel, best_path);
-                gtk_tree_view_set_cursor(GTK_TREE_VIEW(app.tree_view), best_path, NULL, FALSE);
-                gtk_tree_view_scroll_to_cell(GTK_TREE_VIEW(app.tree_view), best_path, NULL, FALSE, 0, 0);
-            } else if (app.icon_view && GTK_IS_ICON_VIEW(app.icon_view)) {
-                gtk_icon_view_unselect_all(GTK_ICON_VIEW(app.icon_view));
-                gtk_icon_view_select_path(GTK_ICON_VIEW(app.icon_view), best_path);
-                gtk_icon_view_set_cursor(GTK_ICON_VIEW(app.icon_view), best_path, NULL, FALSE);
-                gtk_icon_view_scroll_to_path(GTK_ICON_VIEW(app.icon_view), best_path, FALSE, 0, 0);
-            }
-            gtk_tree_path_free(best_path);
         }
     }
 
@@ -1367,12 +1323,6 @@ static void navigate_to(const char *path, gboolean record_history) {
     }
 
     refresh_dir();
-}
-
-static void navigate_and_select(const char *dir_path, const char *select_full_path) {
-    g_free(app.pending_select_path);
-    app.pending_select_path = select_full_path ? g_strdup(select_full_path) : NULL;
-    navigate_to(dir_path, TRUE);
 }
 
 static void go_back(void) {
