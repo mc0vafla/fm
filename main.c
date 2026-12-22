@@ -7911,113 +7911,96 @@ static gboolean startup_deferred_idle(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
-enum {
-    DMENU_COL_MARKUP,
-    DMENU_COL_RAW,
-    DMENU_NUM_COLS
-};
-
-typedef struct {
-    const char *text;
-    int score;
-    int orig_idx;
-} DmenuMatch;
-
 typedef struct {
     GtkWidget *window;
-    GtkWidget *entry;
-    GtkWidget *tree_view;
-    GtkListStore *store;
     GPtrArray *items;
-    char *selected;
+    GPtrArray *cards;
+    GPtrArray *icons;
+    int selected_idx;
     gboolean accepted;
 } DmenuCtx;
 
-static int compare_dmenu_matches(gconstpointer a, gconstpointer b) {
-    const DmenuMatch *ma = a;
-    const DmenuMatch *mb = b;
-    if (ma->score != mb->score) return (mb->score > ma->score) ? 1 : -1;
-    return (ma->orig_idx < mb->orig_idx) ? -1 : (ma->orig_idx > mb->orig_idx ? 1 : 0);
-}
-
-static void dmenu_populate(DmenuCtx *ctx, const char *query) {
-    gtk_list_store_clear(ctx->store);
-    gboolean has_query = (query && query[0] != '\0');
-    BrootQuery bq;
-    if (has_query) {
-        has_query = broot_query_init(&bq, query);
-    }
-
-    GArray *matches = g_array_new(FALSE, FALSE, sizeof(DmenuMatch));
-    for (guint i = 0; i < ctx->items->len; i++) {
-        const char *line = g_ptr_array_index(ctx->items, i);
-        int score = 0;
-        if (has_query) {
-            score = broot_fuzzy_score_q(&bq, line, NULL, 0, NULL);
-            if (score <= 0) continue;
-        }
-        DmenuMatch m = { .text = line, .score = score, .orig_idx = (int)i };
-        g_array_append_val(matches, m);
-    }
-
-    if (has_query && matches->len > 1) {
-        g_array_sort(matches, compare_dmenu_matches);
-    }
-
-    for (guint i = 0; i < matches->len; i++) {
-        DmenuMatch *m = &g_array_index(matches, DmenuMatch, i);
-        char *markup = NULL;
-        if (has_query) {
-            int pos[256];
-            int cnt = 0;
-            broot_fuzzy_score_q(&bq, m->text, pos, 256, &cnt);
-            markup = build_highlighted_markup(m->text, pos, cnt);
+static void dmenu_update_selection(DmenuCtx *ctx, int new_idx) {
+    if (!ctx->cards || ctx->cards->len == 0) return;
+    int count = (int)ctx->cards->len;
+    if (new_idx < 0) new_idx = count - 1;
+    if (new_idx >= count) new_idx = 0;
+    ctx->selected_idx = new_idx;
+    for (int i = 0; i < count; i++) {
+        GtkWidget *btn = g_ptr_array_index(ctx->cards, i);
+        GtkStyleContext *sc = gtk_widget_get_style_context(btn);
+        if (i == new_idx) {
+            gtk_style_context_add_class(sc, "dmenu-card-selected");
         } else {
-            markup = g_markup_escape_text(m->text, -1);
+            gtk_style_context_remove_class(sc, "dmenu-card-selected");
         }
-        GtkTreeIter iter;
-        gtk_list_store_insert_with_values(ctx->store, &iter, -1,
-                                          DMENU_COL_MARKUP, markup,
-                                          DMENU_COL_RAW, m->text,
-                                          -1);
-        g_free(markup);
-    }
-    g_array_free(matches, TRUE);
-
-    GtkTreeIter first;
-    if (gtk_tree_model_get_iter_first(GTK_TREE_MODEL(ctx->store), &first)) {
-        GtkTreePath *p = gtk_tree_model_get_path(GTK_TREE_MODEL(ctx->store), &first);
-        GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
-        gtk_tree_selection_select_path(sel, p);
-        gtk_tree_view_set_cursor(GTK_TREE_VIEW(ctx->tree_view), p, NULL, FALSE);
-        gtk_tree_view_scroll_to_cell(GTK_TREE_VIEW(ctx->tree_view), p, NULL, FALSE, 0, 0);
-        gtk_tree_path_free(p);
+        GtkWidget *icon = g_ptr_array_index(ctx->icons, i);
+        gtk_widget_queue_draw(icon);
     }
 }
 
-static void dmenu_accept_selected(DmenuCtx *ctx) {
-    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
-    GtkTreeModel *model = NULL;
-    GtkTreeIter iter;
-    if (!gtk_tree_selection_get_selected(sel, &model, &iter)) return;
-    char *raw = NULL;
-    gtk_tree_model_get(model, &iter, DMENU_COL_RAW, &raw, -1);
-    if (raw) {
-        g_free(ctx->selected);
-        ctx->selected = raw;
-        ctx->accepted = TRUE;
-        gtk_main_quit();
-    }
-}
-
-static void on_dmenu_entry_changed(GtkEditable *editable, gpointer data) {
+static gboolean on_dmenu_monitor_draw(GtkWidget *widget, cairo_t *cr, gpointer data) {
     DmenuCtx *ctx = data;
-    dmenu_populate(ctx, gtk_entry_get_text(GTK_ENTRY(editable)));
+    int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "dmenu-idx"));
+    gboolean sel = (idx == ctx->selected_idx);
+
+    GtkAllocation alloc;
+    gtk_widget_get_allocation(widget, &alloc);
+    double w = alloc.width;
+    double h = alloc.height;
+
+    double sw = (w > 96.0) ? 92.0 : (w - 8.0);
+    double sh = sw * 0.60;
+    double sx = (w - sw) * 0.5;
+    double sy = (h - sh - 12.0) * 0.5;
+    double r = 5.0;
+
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, sx + sw - r, sy + r, r, -G_PI / 2.0, 0.0);
+    cairo_arc(cr, sx + sw - r, sy + sh - r, r, 0.0, G_PI / 2.0);
+    cairo_arc(cr, sx + r, sy + sh - r, r, G_PI / 2.0, G_PI);
+    cairo_arc(cr, sx + r, sy + r, r, G_PI, 3.0 * G_PI / 2.0);
+    cairo_close_path(cr);
+
+    if (sel) {
+        cairo_set_source_rgba(cr, 0.847, 0.478, 0.478, 0.16);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgb(cr, 0.847, 0.478, 0.478);
+    } else {
+        cairo_set_source_rgba(cr, 0.145, 0.137, 0.133, 0.90);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgb(cr, 0.48, 0.44, 0.41);
+    }
+    cairo_set_line_width(cr, 2.0);
+    cairo_stroke(cr);
+
+    double cx = w * 0.5;
+    double base_y = sy + sh + 9.0;
+    cairo_set_line_width(cr, 2.0);
+    cairo_move_to(cr, cx, sy + sh);
+    cairo_line_to(cr, cx, base_y);
+    cairo_stroke(cr);
+    cairo_move_to(cr, cx - 16.0, base_y);
+    cairo_line_to(cr, cx + 16.0, base_y);
+    cairo_stroke(cr);
+
+    return FALSE;
 }
 
-static void on_dmenu_row_activated(GtkTreeView *tv, GtkTreePath *path, GtkTreeViewColumn *col, gpointer data) {
-    (void)tv; (void)path; (void)col;
-    dmenu_accept_selected((DmenuCtx *)data);
+static void on_dmenu_card_clicked(GtkButton *btn, gpointer data) {
+    DmenuCtx *ctx = data;
+    int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "dmenu-idx"));
+    ctx->selected_idx = idx;
+    ctx->accepted = TRUE;
+    gtk_main_quit();
+}
+
+static gboolean on_dmenu_card_enter(GtkWidget *widget, GdkEventCrossing *ev, gpointer data) {
+    (void)ev;
+    DmenuCtx *ctx = data;
+    int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "dmenu-idx"));
+    dmenu_update_selection(ctx, idx);
+    return FALSE;
 }
 
 static gboolean on_dmenu_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
@@ -8028,31 +8011,17 @@ static gboolean on_dmenu_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data)
         gtk_main_quit();
         return TRUE;
     }
-    if (ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter) {
-        dmenu_accept_selected(ctx);
+    if (ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter || ev->keyval == GDK_KEY_space) {
+        ctx->accepted = TRUE;
+        gtk_main_quit();
         return TRUE;
     }
-    guint arrow = translate_ctrl_hjkl_to_arrow(ev);
-    if (arrow == GDK_KEY_Left || arrow == GDK_KEY_Right) {
-        dispatch_arrow_to_widget(ctx->entry, arrow);
+    if (ev->keyval == GDK_KEY_Left || ev->keyval == GDK_KEY_h || ev->keyval == GDK_KEY_Up || ev->keyval == GDK_KEY_k) {
+        dmenu_update_selection(ctx, ctx->selected_idx - 1);
         return TRUE;
     }
-    guint nav_key = (arrow == GDK_KEY_Up || arrow == GDK_KEY_Down) ? arrow : ev->keyval;
-    if (nav_key == GDK_KEY_Up || nav_key == GDK_KEY_Down) {
-        GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
-        GtkTreeModel *model = GTK_TREE_MODEL(ctx->store);
-        GtkTreeIter iter;
-        if (gtk_tree_selection_get_selected(sel, NULL, &iter)) {
-            GtkTreePath *path = gtk_tree_model_get_path(model, &iter);
-            if (nav_key == GDK_KEY_Down) gtk_tree_path_next(path);
-            else gtk_tree_path_prev(path);
-            if (gtk_tree_model_get_iter(model, &iter, path)) {
-                gtk_tree_selection_select_path(sel, path);
-                gtk_tree_view_set_cursor(GTK_TREE_VIEW(ctx->tree_view), path, NULL, FALSE);
-                gtk_tree_view_scroll_to_cell(GTK_TREE_VIEW(ctx->tree_view), path, NULL, FALSE, 0, 0);
-            }
-            gtk_tree_path_free(path);
-        }
+    if (ev->keyval == GDK_KEY_Right || ev->keyval == GDK_KEY_l || ev->keyval == GDK_KEY_Down || ev->keyval == GDK_KEY_j || ev->keyval == GDK_KEY_Tab) {
+        dmenu_update_selection(ctx, ctx->selected_idx + 1);
         return TRUE;
     }
     return FALSE;
@@ -8061,62 +8030,35 @@ static gboolean on_dmenu_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data)
 static void dmenu_apply_css(void) {
     static const char *css =
         "#dmenu-window {"
-        "  background-color: #15161b;"
-        "  border: 1px solid #2f3340;"
-        "  border-radius: 12px;"
+        "  background-color: #242322;"
+        "  border: none;"
+        "  border-radius: 0px;"
         "}"
         "#dmenu-title {"
-        "  color: #f2f4f8;"
-        "  font-size: 15px;"
+        "  color: #dcd5c9;"
+        "  font-size: 14px;"
         "  font-weight: 700;"
         "}"
-        "#dmenu-badge {"
-        "  color: #9ba3b4;"
-        "  background-color: #20232d;"
-        "  border-radius: 999px;"
-        "  padding: 2px 9px;"
-        "  font-size: 11px;"
-        "  font-weight: 600;"
-        "}"
-        "#dmenu-entry {"
-        "  background-color: #1d2028;"
-        "  color: #f2f4f8;"
-        "  caret-color: #6ea0ff;"
-        "  border: 1px solid #303647;"
+        "#dmenu-card {"
+        "  background-color: #2d2b29;"
+        "  background-image: none;"
+        "  border: 2px solid #3f3b38;"
         "  border-radius: 8px;"
-        "  padding: 7px 11px;"
-        "  font-size: 13px;"
+        "  padding: 16px 14px 12px 14px;"
         "  box-shadow: none;"
         "}"
-        "#dmenu-entry:focus {"
-        "  border-color: #5b8af5;"
-        "  background-color: #20242e;"
+        "#dmenu-card:hover {"
+        "  background-color: #36302f;"
+        "  border-color: #b46a6a;"
         "}"
-        "#dmenu-scroll {"
-        "  background-color: transparent;"
-        "  border: none;"
+        "#dmenu-card.dmenu-card-selected {"
+        "  background-color: #3b2c2b;"
+        "  border-color: #d87a7a;"
         "}"
-        "#dmenu-list {"
-        "  background-color: transparent;"
-        "  color: #d7dce6;"
+        "#dmenu-card-label {"
+        "  color: #dcd5c9;"
         "  font-size: 13px;"
-        "  font-weight: 500;"
-        "}"
-        "#dmenu-list:selected {"
-        "  background-color: #283b60;"
-        "  color: #f6f9ff;"
-        "  border-radius: 7px;"
-        "}"
-        "#dmenu-list:hover {"
-        "  background-color: #222633;"
-        "}"
-        "#dmenu-sep {"
-        "  background-color: #262a36;"
-        "  min-height: 1px;"
-        "}"
-        "#dmenu-hint {"
-        "  color: #778094;"
-        "  font-size: 11px;"
+        "  font-weight: 600;"
         "}";
     GtkCssProvider *provider = gtk_css_provider_new();
     gtk_css_provider_load_from_data(provider, css, -1, NULL);
@@ -8152,12 +8094,16 @@ static int run_dmenu_mode(const char *prompt) {
 
     DmenuCtx ctx = {0};
     ctx.items = items;
+    ctx.cards = g_ptr_array_new();
+    ctx.icons = g_ptr_array_new();
+    ctx.selected_idx = 0;
 
-    const char *title = (prompt && prompt[0]) ? prompt : "Select";
-    int visible_rows = (int)items->len;
-    if (visible_rows < 2) visible_rows = 2;
-    if (visible_rows > 7) visible_rows = 7;
-    int win_h = 128 + visible_rows * 40;
+    const char *title = (prompt && prompt[0]) ? prompt : "Select monitor";
+    int cols = (items->len <= 3) ? (int)items->len : 3;
+    int rows = ((int)items->len + cols - 1) / cols;
+    int win_w = cols * 168 + (cols - 1) * 14 + 40;
+    if (win_w < 360) win_w = 360;
+    int win_h = rows * 134 + (rows - 1) * 14 + 78;
 
     ctx.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_widget_set_name(ctx.window, "dmenu-window");
@@ -8166,89 +8112,83 @@ static int run_dmenu_mode(const char *prompt) {
     gtk_window_set_decorated(GTK_WINDOW(ctx.window), FALSE);
     gtk_window_set_resizable(GTK_WINDOW(ctx.window), FALSE);
     gtk_window_set_position(GTK_WINDOW(ctx.window), GTK_WIN_POS_CENTER);
-    gtk_window_set_default_size(GTK_WINDOW(ctx.window), 440, win_h);
-    gtk_widget_set_size_request(ctx.window, 440, win_h);
+    gtk_window_set_default_size(GTK_WINDOW(ctx.window), win_w, win_h);
+    gtk_widget_set_size_request(ctx.window, win_w, win_h);
     gtk_window_set_keep_above(GTK_WINDOW(ctx.window), TRUE);
     gtk_window_set_skip_taskbar_hint(GTK_WINDOW(ctx.window), TRUE);
 
-    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_widget_set_margin_start(vbox, 16);
-    gtk_widget_set_margin_end(vbox, 16);
-    gtk_widget_set_margin_top(vbox, 14);
-    gtk_widget_set_margin_bottom(vbox, 12);
+    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+    gtk_widget_set_margin_start(vbox, 20);
+    gtk_widget_set_margin_end(vbox, 20);
+    gtk_widget_set_margin_top(vbox, 18);
+    gtk_widget_set_margin_bottom(vbox, 20);
     gtk_container_add(GTK_CONTAINER(ctx.window), vbox);
 
-    GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *title_lbl = gtk_label_new(title);
     gtk_widget_set_name(title_lbl, "dmenu-title");
-    gtk_label_set_xalign(GTK_LABEL(title_lbl), 0.0f);
-    gtk_box_pack_start(GTK_BOX(header), title_lbl, TRUE, TRUE, 0);
+    gtk_label_set_xalign(GTK_LABEL(title_lbl), 0.5f);
+    gtk_box_pack_start(GTK_BOX(vbox), title_lbl, FALSE, FALSE, 0);
 
-    char badge_txt[32];
-    g_snprintf(badge_txt, sizeof(badge_txt), "%u", items->len);
-    GtkWidget *badge_lbl = gtk_label_new(badge_txt);
-    gtk_widget_set_name(badge_lbl, "dmenu-badge");
-    gtk_box_pack_end(GTK_BOX(header), badge_lbl, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(vbox), header, FALSE, FALSE, 0);
+    GtkWidget *grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 14);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 14);
+    gtk_grid_set_column_homogeneous(GTK_GRID(grid), TRUE);
+    gtk_widget_set_halign(grid, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(grid, GTK_ALIGN_CENTER);
+    gtk_box_pack_start(GTK_BOX(vbox), grid, TRUE, TRUE, 0);
 
-    ctx.entry = gtk_search_entry_new();
-    gtk_widget_set_name(ctx.entry, "dmenu-entry");
-    gtk_entry_set_placeholder_text(GTK_ENTRY(ctx.entry), "Filter...");
-    gtk_box_pack_start(GTK_BOX(vbox), ctx.entry, FALSE, FALSE, 0);
+    for (guint i = 0; i < items->len; i++) {
+        const char *name = g_ptr_array_index(items, i);
+        GtkWidget *btn = gtk_button_new();
+        gtk_widget_set_name(btn, "dmenu-card");
+        gtk_button_set_relief(GTK_BUTTON(btn), GTK_RELIEF_NONE);
+        gtk_widget_set_can_focus(btn, FALSE);
+        gtk_widget_set_size_request(btn, 168, 128);
+        g_object_set_data(G_OBJECT(btn), "dmenu-idx", GINT_TO_POINTER((int)i));
+        gtk_widget_add_events(btn, GDK_ENTER_NOTIFY_MASK);
 
-    ctx.store = gtk_list_store_new(DMENU_NUM_COLS, G_TYPE_STRING, G_TYPE_STRING);
-    ctx.tree_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(ctx.store));
-    gtk_widget_set_name(ctx.tree_view, "dmenu-list");
-    gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(ctx.tree_view), FALSE);
-    gtk_tree_view_set_enable_search(GTK_TREE_VIEW(ctx.tree_view), FALSE);
-    gtk_tree_view_set_hover_selection(GTK_TREE_VIEW(ctx.tree_view), TRUE);
-    gtk_tree_view_set_activate_on_single_click(GTK_TREE_VIEW(ctx.tree_view), FALSE);
+        GtkWidget *cv = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+        gtk_widget_set_valign(cv, GTK_ALIGN_CENTER);
+        gtk_container_add(GTK_CONTAINER(btn), cv);
 
-    GtkCellRenderer *renderer = gtk_cell_renderer_text_new();
-    g_object_set(renderer,
-                 "ellipsize", PANGO_ELLIPSIZE_END,
-                 "xpad", 12,
-                 "ypad", 9,
-                 NULL);
-    GtkTreeViewColumn *col = gtk_tree_view_column_new_with_attributes("Item", renderer, "markup", DMENU_COL_MARKUP, NULL);
-    gtk_tree_view_column_set_expand(col, TRUE);
-    gtk_tree_view_append_column(GTK_TREE_VIEW(ctx.tree_view), col);
+        GtkWidget *icon = gtk_drawing_area_new();
+        gtk_widget_set_size_request(icon, 112, 74);
+        g_object_set_data(G_OBJECT(icon), "dmenu-idx", GINT_TO_POINTER((int)i));
+        g_signal_connect(icon, "draw", G_CALLBACK(on_dmenu_monitor_draw), &ctx);
+        gtk_box_pack_start(GTK_BOX(cv), icon, FALSE, FALSE, 0);
 
-    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
-    gtk_widget_set_name(scroll, "dmenu-scroll");
-    gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scroll), GTK_SHADOW_NONE);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_container_add(GTK_CONTAINER(scroll), ctx.tree_view);
-    gtk_box_pack_start(GTK_BOX(vbox), scroll, TRUE, TRUE, 0);
+        GtkWidget *lbl = gtk_label_new(name);
+        gtk_widget_set_name(lbl, "dmenu-card-label");
+        gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
+        gtk_box_pack_start(GTK_BOX(cv), lbl, FALSE, FALSE, 0);
 
-    GtkWidget *sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
-    gtk_widget_set_name(sep, "dmenu-sep");
-    gtk_box_pack_start(GTK_BOX(vbox), sep, FALSE, FALSE, 0);
+        g_signal_connect(btn, "clicked", G_CALLBACK(on_dmenu_card_clicked), &ctx);
+        g_signal_connect(btn, "enter-notify-event", G_CALLBACK(on_dmenu_card_enter), &ctx);
 
-    GtkWidget *hint = gtk_label_new("↑↓ Navigate   ·   Enter Select   ·   Esc Cancel");
-    gtk_widget_set_name(hint, "dmenu-hint");
-    gtk_label_set_xalign(GTK_LABEL(hint), 0.5f);
-    gtk_box_pack_start(GTK_BOX(vbox), hint, FALSE, FALSE, 0);
+        g_ptr_array_add(ctx.cards, btn);
+        g_ptr_array_add(ctx.icons, icon);
+
+        gtk_grid_attach(GTK_GRID(grid), btn, (int)(i % (guint)cols), (int)(i / (guint)cols), 1, 1);
+    }
 
     g_signal_connect(ctx.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
     g_signal_connect(ctx.window, "key-press-event", G_CALLBACK(on_dmenu_key_press), &ctx);
-    g_signal_connect(ctx.entry, "changed", G_CALLBACK(on_dmenu_entry_changed), &ctx);
-    g_signal_connect(ctx.tree_view, "row-activated", G_CALLBACK(on_dmenu_row_activated), &ctx);
 
-    dmenu_populate(&ctx, "");
+    dmenu_update_selection(&ctx, 0);
 
     gtk_widget_show_all(ctx.window);
-    gtk_widget_grab_focus(ctx.entry);
     gtk_main();
 
     int rc = 1;
-    if (ctx.accepted && ctx.selected) {
-        fprintf(stdout, "%s\n", ctx.selected);
+    if (ctx.accepted && ctx.selected_idx >= 0 && (guint)ctx.selected_idx < items->len) {
+        const char *chosen = g_ptr_array_index(items, (guint)ctx.selected_idx);
+        fprintf(stdout, "%s\n", chosen);
         fflush(stdout);
         rc = 0;
     }
 
-    g_free(ctx.selected);
+    g_ptr_array_free(ctx.icons, TRUE);
+    g_ptr_array_free(ctx.cards, TRUE);
     g_ptr_array_free(items, TRUE);
     return rc;
 }
