@@ -15,6 +15,7 @@
 #include <sys/statvfs.h>
 #include <errno.h>
 #include <unistd.h>
+#include <mntent.h>
 #include <limits.h>
 #include <pthread.h>
 #include <ctype.h>
@@ -7433,15 +7434,22 @@ static gboolean apply_mounts_idle(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
-static GVolumeMonitor *fm_vol_monitor = NULL;
-
-static void start_async_mounts_load(void);
-
-static void on_fm_mount_event(GVolumeMonitor *mon, gpointer arg, gpointer user_data) {
-    (void)mon;
-    (void)arg;
-    (void)user_data;
-    start_async_mounts_load();
+static gboolean fstab_should_skip(const struct mntent *ent) {
+    if (!ent || !ent->mnt_dir || !ent->mnt_type) return TRUE;
+    const char *dir = ent->mnt_dir;
+    const char *type = ent->mnt_type;
+    if (strcmp(dir, "/") == 0 || strcmp(dir, "none") == 0 || strcmp(dir, "swap") == 0) return TRUE;
+    if (strcmp(dir, "/boot") == 0 || strcmp(dir, "/boot/efi") == 0 || strcmp(dir, "/efi") == 0) return TRUE;
+    if (strcmp(dir, "/home") == 0 || strcmp(dir, "/var") == 0 || strcmp(dir, "/usr") == 0 || strcmp(dir, "/tmp") == 0) return TRUE;
+    if (g_str_has_prefix(dir, "/proc") || g_str_has_prefix(dir, "/sys") || g_str_has_prefix(dir, "/dev") || g_str_has_prefix(dir, "/run")) return TRUE;
+    if (strcmp(type, "swap") == 0 || strcmp(type, "proc") == 0 || strcmp(type, "sysfs") == 0 ||
+        strcmp(type, "tmpfs") == 0 || strcmp(type, "devtmpfs") == 0 || strcmp(type, "devpts") == 0 ||
+        strcmp(type, "cgroup") == 0 || strcmp(type, "cgroup2") == 0 || strcmp(type, "debugfs") == 0 ||
+        strcmp(type, "pstore") == 0 || strcmp(type, "efivarfs") == 0 || strcmp(type, "securityfs") == 0 ||
+        strcmp(type, "configfs") == 0 || strcmp(type, "fusectl") == 0 || strcmp(type, "none") == 0) {
+        return TRUE;
+    }
+    return FALSE;
 }
 
 static gboolean mount_path_exists(GList *entries, const char *path) {
@@ -7452,71 +7460,26 @@ static gboolean mount_path_exists(GList *entries, const char *path) {
     return FALSE;
 }
 
-static void scan_media_root_dir(GList **entries, const char *root_dir) {
-    if (!root_dir || !g_file_test(root_dir, G_FILE_TEST_IS_DIR)) return;
-    GDir *d = g_dir_open(root_dir, 0, NULL);
-    if (!d) return;
-    const char *fname;
-    while ((fname = g_dir_read_name(d)) != NULL) {
-        if (fname[0] == '.') continue;
-        char *full = g_build_filename(root_dir, fname, NULL);
-        if (g_file_test(full, G_FILE_TEST_IS_DIR) && !mount_path_exists(*entries, full)) {
-            MountEntry *e = g_new0(MountEntry, 1);
-            e->name = g_strdup(fname);
-            e->path = full;
-            e->mount = NULL;
-            *entries = g_list_prepend(*entries, e);
-        } else {
-            g_free(full);
-        }
-    }
-    g_dir_close(d);
-}
-
 static void start_async_mounts_load(void) {
     app.bookmarks_gen++;
     guint gen_id = app.bookmarks_gen;
-    if (!fm_vol_monitor) {
-        fm_vol_monitor = g_volume_monitor_get();
-        if (fm_vol_monitor) {
-            g_signal_connect(fm_vol_monitor, "mount-added", G_CALLBACK(on_fm_mount_event), NULL);
-            g_signal_connect(fm_vol_monitor, "mount-removed", G_CALLBACK(on_fm_mount_event), NULL);
-            g_signal_connect(fm_vol_monitor, "mount-changed", G_CALLBACK(on_fm_mount_event), NULL);
-            g_signal_connect(fm_vol_monitor, "volume-added", G_CALLBACK(on_fm_mount_event), NULL);
-            g_signal_connect(fm_vol_monitor, "volume-removed", G_CALLBACK(on_fm_mount_event), NULL);
-        }
-    }
     GList *entries = NULL;
-    if (fm_vol_monitor) {
-        GList *mounts = g_volume_monitor_get_mounts(fm_vol_monitor);
-        for (GList *l = mounts; l != NULL; l = l->next) {
-            GMount *mount = G_MOUNT(l->data);
-            GFile *root = g_mount_get_root(mount);
-            char *path = root ? g_file_get_path(root) : NULL;
-            char *name = g_mount_get_name(mount);
-            if (path && name) {
-                MountEntry *e = g_new0(MountEntry, 1);
-                e->name = name;
-                e->path = path;
-                e->mount = g_object_ref(mount);
-                entries = g_list_prepend(entries, e);
-            } else {
-                g_free(path);
-                g_free(name);
-            }
-            if (root) g_object_unref(root);
-            g_object_unref(mount);
+    FILE *fp = setmntent("/etc/fstab", "r");
+    if (fp) {
+        struct mntent *ent;
+        while ((ent = getmntent(fp)) != NULL) {
+            if (fstab_should_skip(ent)) continue;
+            if (!g_file_test(ent->mnt_dir, G_FILE_TEST_IS_DIR)) continue;
+            if (mount_path_exists(entries, ent->mnt_dir)) continue;
+            char *base = g_path_get_basename(ent->mnt_dir);
+            MountEntry *e = g_new0(MountEntry, 1);
+            e->name = (base && base[0] && strcmp(base, "/") != 0) ? base : g_strdup(ent->mnt_dir);
+            if (e->name != base) g_free(base);
+            e->path = g_strdup(ent->mnt_dir);
+            e->mount = NULL;
+            entries = g_list_prepend(entries, e);
         }
-        g_list_free(mounts);
-    }
-    const char *user = g_get_user_name();
-    if (user && user[0]) {
-        char *rm = g_build_filename("/run/media", user, NULL);
-        char *md = g_build_filename("/media", user, NULL);
-        scan_media_root_dir(&entries, rm);
-        scan_media_root_dir(&entries, md);
-        g_free(rm);
-        g_free(md);
+        endmntent(fp);
     }
     MountLoadResult *res = g_new0(MountLoadResult, 1);
     res->gen_id = gen_id;
