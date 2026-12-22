@@ -219,7 +219,6 @@ static void on_menu_restore_from_trash(GtkMenuItem *item, gpointer data);
 static void unpin_path_from_bookmarks(const char *path);
 static gboolean is_path_in_gtk_bookmarks(const char *path);
 static void add_sidebar_item(const char *label, const char *path, const char *icon_name, gboolean is_trash, gboolean is_mount, GMount *mount);
-static GdkPixbuf *get_fast_file_icon(gboolean is_dir, const char *full_path, const char *name, int size);
 static void push_undo(UndoType type, const char *src, const char *dst);
 static void free_undo_op(UndoOp *op);
 static char *find_latest_in_trash(const char *orig_path);
@@ -1987,63 +1986,6 @@ static GdkPixbuf *get_cached_icon_by_ext(gboolean is_dir, const char *name, int 
         }
     }
     GdkPixbuf *pix = load_safe_icon(icn, size);
-    if (!pix) pix = load_safe_icon("text-x-generic", size);
-    return pix;
-}
-
-static GdkPixbuf *get_fast_file_icon(gboolean is_dir, const char *full_path, const char *name, int size) {
-    GdkPixbuf *pix = NULL;
-    if (is_dir) {
-        pix = load_safe_icon("folder", size);
-        if (!pix) pix = load_safe_icon("inode-directory", size);
-    } else {
-        if (full_path) {
-            GFile *file = make_gfile(full_path);
-            GFileInfo *info = file ? g_file_query_info(file, G_FILE_ATTRIBUTE_STANDARD_ICON "," G_FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE,
-                                                       G_FILE_QUERY_INFO_NONE, NULL, NULL) : NULL;
-            if (info) {
-                GIcon *icon = g_file_info_get_icon(info);
-                if (icon && G_IS_THEMED_ICON(icon)) {
-                    const gchar *const *icon_names = g_themed_icon_get_names(G_THEMED_ICON(icon));
-                    if (icon_names) {
-                        for (int i = 0; icon_names[i] != NULL; i++) {
-                            pix = load_safe_icon(icon_names[i], size);
-                            if (pix) break;
-                        }
-                    }
-                }
-                g_object_unref(info);
-            }
-            if (file) g_object_unref(file);
-        }
-
-        if (!pix && name) {
-            const char *ext = strrchr(name, '.');
-            const char *icn = "text-x-generic";
-            if (g_ascii_strcasecmp(name, "Makefile") == 0 || g_ascii_strcasecmp(name, "CMakeLists.txt") == 0) {
-                icn = "text-x-script";
-            } else if (ext) {
-                if (g_ascii_strcasecmp(ext, ".png") == 0 || g_ascii_strcasecmp(ext, ".jpg") == 0 ||
-                    g_ascii_strcasecmp(ext, ".jpeg") == 0 || g_ascii_strcasecmp(ext, ".gif") == 0 ||
-                    g_ascii_strcasecmp(ext, ".webp") == 0 || g_ascii_strcasecmp(ext, ".bmp") == 0) {
-                    icn = "image-x-generic";
-                } else if (g_ascii_strcasecmp(ext, ".mp3") == 0 || g_ascii_strcasecmp(ext, ".flac") == 0 || g_ascii_strcasecmp(ext, ".wav") == 0) {
-                    icn = "audio-x-generic";
-                } else if (g_ascii_strcasecmp(ext, ".mp4") == 0 || g_ascii_strcasecmp(ext, ".mkv") == 0 || g_ascii_strcasecmp(ext, ".avi") == 0) {
-                    icn = "video-x-generic";
-                } else if (g_ascii_strcasecmp(ext, ".zip") == 0 || g_ascii_strcasecmp(ext, ".tar") == 0 || g_ascii_strcasecmp(ext, ".gz") == 0 || g_ascii_strcasecmp(ext, ".xz") == 0 || g_ascii_strcasecmp(ext, ".7z") == 0 || g_ascii_strcasecmp(ext, ".rar") == 0) {
-                    icn = "package-x-generic";
-                } else if (g_ascii_strcasecmp(ext, ".c") == 0 || g_ascii_strcasecmp(ext, ".cpp") == 0 || g_ascii_strcasecmp(ext, ".h") == 0) {
-                    icn = "text-x-csrc";
-                } else if (g_ascii_strcasecmp(ext, ".py") == 0 || g_ascii_strcasecmp(ext, ".sh") == 0) {
-                    icn = "text-x-script";
-                } else if (g_ascii_strcasecmp(ext, ".pdf") == 0) {
-                    icn = "x-office-document";
-                }
-            }
-            pix = load_safe_icon(icn, size);
-        }
-    }
     if (!pix) pix = load_safe_icon("text-x-generic", size);
     return pix;
 }
@@ -8030,46 +7972,46 @@ static gboolean on_dmenu_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data)
 static void fm_apply_theme_css(void) {
     static const char *css =
         "window, dialog, messagedialog, .background {"
-        "  background-color: #242322;"
+        "  background-color: #1d1f1f;"
         "  color: #dcd5c9;"
         "  border: none;"
         "  border-radius: 0px;"
         "}"
         "headerbar, toolbar, .toolbar, statusbar, actionbar, .action-bar {"
-        "  background-color: #2a2826;"
+        "  background-color: #242626;"
         "  background-image: none;"
         "  color: #dcd5c9;"
-        "  border-color: #3f3b38;"
+        "  border-color: #353838;"
         "  box-shadow: none;"
         "}"
         "headerbar {"
-        "  border-bottom: 1px solid #3f3b38;"
+        "  border-bottom: 1px solid #353838;"
         "}"
         "statusbar, .statusbar {"
-        "  border-top: 1px solid #3f3b38;"
+        "  border-top: 1px solid #353838;"
         "  color: #9c9288;"
         "  font-size: 12px;"
         "}"
         "paned > separator {"
-        "  background-color: #3f3b38;"
+        "  background-color: #353838;"
         "  min-width: 1px;"
         "  min-height: 1px;"
         "}"
         "separator {"
-        "  background-color: #3f3b38;"
+        "  background-color: #353838;"
         "  min-width: 1px;"
         "  min-height: 1px;"
         "}"
         "scrolledwindow, viewport, frame > border {"
-        "  background-color: #242322;"
-        "  border-color: #3f3b38;"
+        "  background-color: #1d1f1f;"
+        "  border-color: #353838;"
         "}"
         "treeview, treeview.view, iconview, iconview.view, list, .view {"
-        "  background-color: #242322;"
+        "  background-color: #1d1f1f;"
         "  color: #dcd5c9;"
         "}"
         "treeview.view:hover, iconview.view:hover, row:hover {"
-        "  background-color: #302d2b;"
+        "  background-color: #292c2c;"
         "  color: #f0ebe2;"
         "}"
         "treeview.view:selected, treeview.view:selected:focus,"
@@ -8081,17 +8023,17 @@ static void fm_apply_theme_css(void) {
         "  border-color: #d87a7a;"
         "}"
         "treeview header button {"
-        "  background-color: #2a2826;"
+        "  background-color: #242626;"
         "  background-image: none;"
         "  color: #9c9288;"
         "  border: none;"
-        "  border-right: 1px solid #3f3b38;"
-        "  border-bottom: 1px solid #3f3b38;"
+        "  border-right: 1px solid #353838;"
+        "  border-bottom: 1px solid #353838;"
         "  padding: 5px 8px;"
         "  box-shadow: none;"
         "}"
         "treeview header button:hover {"
-        "  background-color: #33302d;"
+        "  background-color: #2d3030;"
         "  color: #dcd5c9;"
         "}"
         "rubberband, .rubberband {"
@@ -8099,15 +8041,15 @@ static void fm_apply_theme_css(void) {
         "  border: 1px solid #d87a7a;"
         "}"
         "button {"
-        "  background-color: #2f2d2b;"
+        "  background-color: #2b2d2d;"
         "  background-image: none;"
         "  color: #dcd5c9;"
-        "  border: 1px solid #3f3b38;"
+        "  border: 1px solid #353838;"
         "  border-radius: 6px;"
         "  box-shadow: none;"
         "}"
         "button:hover {"
-        "  background-color: #383231;"
+        "  background-color: #332e2e;"
         "  border-color: #b46a6a;"
         "  color: #f0ebe2;"
         "}"
@@ -8117,17 +8059,17 @@ static void fm_apply_theme_css(void) {
         "  color: #f3ece2;"
         "}"
         "button:disabled {"
-        "  background-color: #282624;"
+        "  background-color: #212323;"
         "  color: #6d6660;"
-        "  border-color: #34312e;"
+        "  border-color: #2e3131;"
         "}"
         "button.flat {"
         "  background-color: transparent;"
         "  border-color: transparent;"
         "}"
         "button.flat:hover {"
-        "  background-color: #332f2d;"
-        "  border-color: #3f3b38;"
+        "  background-color: #2d2f2f;"
+        "  border-color: #353838;"
         "}"
         "button.flat:active, button.flat:checked {"
         "  background-color: #3b2c2b;"
@@ -8149,26 +8091,26 @@ static void fm_apply_theme_css(void) {
         "  color: #f3dede;"
         "}"
         "entry {"
-        "  background-color: #2a2826;"
+        "  background-color: #242626;"
         "  background-image: none;"
         "  color: #dcd5c9;"
         "  caret-color: #d87a7a;"
-        "  border: 1px solid #3f3b38;"
+        "  border: 1px solid #353838;"
         "  border-radius: 6px;"
         "  box-shadow: none;"
         "}"
         "entry:focus {"
         "  border-color: #d87a7a;"
-        "  background-color: #2e2b29;"
+        "  background-color: #282a2a;"
         "}"
         "entry selection, label selection, textview text selection {"
         "  background-color: #d87a7a;"
         "  color: #1f1c1b;"
         "}"
         "menu, .menu, .csd menu, popover, .popover {"
-        "  background-color: #2a2826;"
+        "  background-color: #242626;"
         "  color: #dcd5c9;"
-        "  border: 1px solid #3f3b38;"
+        "  border: 1px solid #353838;"
         "  border-radius: 8px;"
         "  padding: 4px;"
         "}"
@@ -8185,7 +8127,7 @@ static void fm_apply_theme_css(void) {
         "  color: #6d6660;"
         "}"
         "menu separator {"
-        "  background-color: #3f3b38;"
+        "  background-color: #353838;"
         "  margin: 4px 6px;"
         "}"
         "scrollbar {"
@@ -8197,7 +8139,7 @@ static void fm_apply_theme_css(void) {
         "  border: none;"
         "}"
         "scrollbar slider {"
-        "  background-color: #494440;"
+        "  background-color: #424646;"
         "  border-radius: 999px;"
         "  min-width: 6px;"
         "  min-height: 6px;"
@@ -8210,8 +8152,8 @@ static void fm_apply_theme_css(void) {
         "  background-color: #d87a7a;"
         "}"
         "notebook > header {"
-        "  background-color: #2a2826;"
-        "  border-bottom: 1px solid #3f3b38;"
+        "  background-color: #242626;"
+        "  border-bottom: 1px solid #353838;"
         "}"
         "notebook > header tab {"
         "  background-color: transparent;"
@@ -8222,18 +8164,18 @@ static void fm_apply_theme_css(void) {
         "}"
         "notebook > header tab:hover {"
         "  color: #dcd5c9;"
-        "  background-color: #302d2b;"
+        "  background-color: #292c2c;"
         "}"
         "notebook > header tab:checked {"
         "  color: #dcd5c9;"
         "  border-bottom-color: #d87a7a;"
-        "  background-color: #2f2a29;"
+        "  background-color: #2b2727;"
         "}"
         "notebook > stack {"
-        "  background-color: #242322;"
+        "  background-color: #1d1f1f;"
         "}"
         "progressbar trough {"
-        "  background-color: #2f2d2b;"
+        "  background-color: #2b2d2d;"
         "  border-radius: 999px;"
         "  min-height: 6px;"
         "}"
@@ -8243,8 +8185,8 @@ static void fm_apply_theme_css(void) {
         "  min-height: 6px;"
         "}"
         "checkbutton check, radiobutton radio {"
-        "  background-color: #2a2826;"
-        "  border: 1px solid #514b47;"
+        "  background-color: #242626;"
+        "  border: 1px solid #484c4c;"
         "}"
         "checkbutton check:checked, radiobutton radio:checked {"
         "  background-color: #d87a7a;"
@@ -8252,8 +8194,8 @@ static void fm_apply_theme_css(void) {
         "  color: #1f1c1b;"
         "}"
         "switch {"
-        "  background-color: #33302d;"
-        "  border: 1px solid #494440;"
+        "  background-color: #2d3030;"
+        "  border: 1px solid #424646;"
         "  border-radius: 999px;"
         "}"
         "switch:checked {"
@@ -8265,9 +8207,9 @@ static void fm_apply_theme_css(void) {
         "  border-radius: 999px;"
         "}"
         "tooltip, tooltip.background {"
-        "  background-color: #2a2826;"
+        "  background-color: #242626;"
         "  color: #dcd5c9;"
-        "  border: 1px solid #3f3b38;"
+        "  border: 1px solid #353838;"
         "  border-radius: 6px;"
         "}"
         "label {"
@@ -8277,13 +8219,13 @@ static void fm_apply_theme_css(void) {
         "  color: #9c9288;"
         "}"
         "textview, textview text {"
-        "  background-color: #242322;"
+        "  background-color: #1d1f1f;"
         "  color: #dcd5c9;"
         "}"
         "combobox button {"
-        "  background-color: #2f2d2b;"
+        "  background-color: #2b2d2d;"
         "  color: #dcd5c9;"
-        "  border: 1px solid #3f3b38;"
+        "  border: 1px solid #353838;"
         "}"
         "infobar > revealer > box {"
         "  background-color: #3b2c2b;"
@@ -8302,7 +8244,7 @@ static void fm_apply_theme_css(void) {
 static void dmenu_apply_css(void) {
     static const char *css =
         "#dmenu-window {"
-        "  background-color: #242322;"
+        "  background-color: #1d1f1f;"
         "  border: none;"
         "  border-radius: 0px;"
         "}"
@@ -8312,15 +8254,15 @@ static void dmenu_apply_css(void) {
         "  font-weight: 700;"
         "}"
         "#dmenu-card {"
-        "  background-color: #2d2b29;"
+        "  background-color: #242626;"
         "  background-image: none;"
-        "  border: 2px solid #3f3b38;"
+        "  border: 2px solid #353838;"
         "  border-radius: 8px;"
         "  padding: 16px 14px 12px 14px;"
         "  box-shadow: none;"
         "}"
         "#dmenu-card:hover {"
-        "  background-color: #36302f;"
+        "  background-color: #312c2c;"
         "  border-color: #b46a6a;"
         "}"
         "#dmenu-card.dmenu-card-selected {"
