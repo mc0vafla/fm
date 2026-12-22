@@ -4912,14 +4912,130 @@ static void on_sidebar_empty_trash(GtkMenuItem *item, gpointer data) {
     empty_trash_fully();
 }
 
+static gboolean is_path_under_mount(const char *current, const char *mount_path) {
+    if (!current || !mount_path || !*mount_path) return FALSE;
+    if (g_strcmp0(current, mount_path) == 0) return TRUE;
+    size_t len = strlen(mount_path);
+    if (mount_path[len - 1] == '/') {
+        return g_str_has_prefix(current, mount_path);
+    }
+    return g_str_has_prefix(current, mount_path) && current[len] == '/';
+}
+
+static GMount *find_mount_for_path(const char *path) {
+    if (!path || !*path) return NULL;
+    char *target = g_canonicalize_filename(path, "/");
+    GVolumeMonitor *vm = g_volume_monitor_get();
+    GMount *found = NULL;
+    if (vm) {
+        GList *mounts = g_volume_monitor_get_mounts(vm);
+        for (GList *l = mounts; l != NULL; l = l->next) {
+            GMount *m = G_MOUNT(l->data);
+            GFile *root = g_mount_get_root(m);
+            if (root) {
+                char *mpath = g_file_get_path(root);
+                if (mpath) {
+                    char *canon = g_canonicalize_filename(mpath, "/");
+                    if (g_strcmp0(canon, target) == 0) {
+                        found = g_object_ref(m);
+                    }
+                    g_free(canon);
+                    g_free(mpath);
+                }
+                g_object_unref(root);
+            }
+            if (found) break;
+        }
+        g_list_free_full(mounts, g_object_unref);
+        g_object_unref(vm);
+    }
+    g_free(target);
+    return found;
+}
+
+static void on_mount_eject_finish(GObject *source_object, GAsyncResult *res, gpointer user_data) {
+    char *mount_path = user_data;
+    GMount *mount = G_MOUNT(source_object);
+    GError *err = NULL;
+    if (g_mount_eject_with_operation_finish(mount, res, &err)) {
+        if (mount_path && is_path_under_mount(app.current_dir, mount_path)) {
+            navigate_to(g_get_home_dir(), FALSE);
+        }
+        set_status("Ejected: %s", mount_path ? mount_path : "device");
+        load_bookmarks();
+    } else {
+        set_status("Eject failed: %s", err ? err->message : (mount_path ? mount_path : "unknown error"));
+        if (err) g_error_free(err);
+    }
+    g_free(mount_path);
+}
+
+static void on_mount_unmount_finish(GObject *source_object, GAsyncResult *res, gpointer user_data) {
+    char *mount_path = user_data;
+    GMount *mount = G_MOUNT(source_object);
+    GError *err = NULL;
+    if (g_mount_unmount_with_operation_finish(mount, res, &err)) {
+        if (mount_path && is_path_under_mount(app.current_dir, mount_path)) {
+            navigate_to(g_get_home_dir(), FALSE);
+        }
+        set_status("Unmounted: %s", mount_path ? mount_path : "device");
+        load_bookmarks();
+    } else {
+        set_status("Unmount failed: %s", err ? err->message : (mount_path ? mount_path : "unknown error"));
+        if (err) g_error_free(err);
+    }
+    g_free(mount_path);
+}
+
+static void on_umount_child_exited(GPid pid, gint wait_status, gpointer user_data) {
+    char *mount_path = user_data;
+    g_spawn_close_pid(pid);
+    if (WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == 0) {
+        if (mount_path && is_path_under_mount(app.current_dir, mount_path)) {
+            navigate_to(g_get_home_dir(), FALSE);
+        }
+        set_status("Ejected: %s", mount_path ? mount_path : "device");
+        load_bookmarks();
+    } else {
+        set_status("Eject failed: %s", mount_path ? mount_path : "device");
+    }
+    g_free(mount_path);
+}
+
 static void on_sidebar_eject(GtkMenuItem *item, gpointer data) {
     (void)item;
     SidebarCtx *ctx = data;
-    if (ctx && ctx->mount) {
-        g_mount_eject_with_operation(ctx->mount, G_MOUNT_UNMOUNT_NONE, NULL, NULL, NULL, NULL);
-        set_status("Ejected device");
-        load_bookmarks();
+    if (!ctx) return;
+
+    char *mount_path = g_strdup(ctx->path);
+    GMount *mount = ctx->mount ? g_object_ref(ctx->mount) : find_mount_for_path(mount_path);
+
+    if (mount) {
+        if (g_mount_can_eject(mount)) {
+            g_mount_eject_with_operation(mount, G_MOUNT_UNMOUNT_NONE, NULL, NULL,
+                                         on_mount_eject_finish, mount_path);
+        } else {
+            g_mount_unmount_with_operation(mount, G_MOUNT_UNMOUNT_NONE, NULL, NULL,
+                                           on_mount_unmount_finish, mount_path);
+        }
+        g_object_unref(mount);
+        return;
     }
+
+    if (mount_path && *mount_path) {
+        char *argv[] = { "umount", "--", mount_path, NULL };
+        GError *err = NULL;
+        GPid pid = 0;
+        if (g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD,
+                          NULL, NULL, &pid, &err)) {
+            g_child_watch_add(pid, on_umount_child_exited, mount_path);
+            return;
+        } else {
+            set_status("Eject failed: %s", err ? err->message : mount_path);
+            if (err) g_error_free(err);
+        }
+    }
+    g_free(mount_path);
 }
 
 static gboolean on_sidebar_button_press(GtkWidget *widget, GdkEventButton *ev, gpointer data) {
@@ -4941,7 +5057,7 @@ static gboolean on_sidebar_button_press(GtkWidget *widget, GdkEventButton *ev, g
             item = gtk_menu_item_new_with_label("Empty Trash");
             g_signal_connect(item, "activate", G_CALLBACK(on_sidebar_empty_trash), NULL);
             gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
-        } else if (ctx->is_mount && ctx->mount) {
+        } else if (ctx->is_mount) {
             item = gtk_menu_item_new_with_label("Eject");
             g_signal_connect(item, "activate", G_CALLBACK(on_sidebar_eject), ctx);
             gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
