@@ -7911,9 +7911,252 @@ static gboolean startup_deferred_idle(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+enum {
+    DMENU_COL_MARKUP,
+    DMENU_COL_RAW,
+    DMENU_NUM_COLS
+};
+
+typedef struct {
+    const char *text;
+    int score;
+    int orig_idx;
+} DmenuMatch;
+
+typedef struct {
+    GtkWidget *window;
+    GtkWidget *entry;
+    GtkWidget *tree_view;
+    GtkListStore *store;
+    GPtrArray *items;
+    char *selected;
+    gboolean accepted;
+} DmenuCtx;
+
+static int compare_dmenu_matches(gconstpointer a, gconstpointer b) {
+    const DmenuMatch *ma = a;
+    const DmenuMatch *mb = b;
+    if (ma->score != mb->score) return (mb->score > ma->score) ? 1 : -1;
+    return (ma->orig_idx < mb->orig_idx) ? -1 : (ma->orig_idx > mb->orig_idx ? 1 : 0);
+}
+
+static void dmenu_populate(DmenuCtx *ctx, const char *query) {
+    gtk_list_store_clear(ctx->store);
+    gboolean has_query = (query && query[0] != '\0');
+    BrootQuery bq;
+    if (has_query) {
+        has_query = broot_query_init(&bq, query);
+    }
+
+    GArray *matches = g_array_new(FALSE, FALSE, sizeof(DmenuMatch));
+    for (guint i = 0; i < ctx->items->len; i++) {
+        const char *line = g_ptr_array_index(ctx->items, i);
+        int score = 0;
+        if (has_query) {
+            score = broot_fuzzy_score_q(&bq, line, NULL, 0, NULL);
+            if (score <= 0) continue;
+        }
+        DmenuMatch m = { .text = line, .score = score, .orig_idx = (int)i };
+        g_array_append_val(matches, m);
+    }
+
+    if (has_query && matches->len > 1) {
+        g_array_sort(matches, compare_dmenu_matches);
+    }
+
+    for (guint i = 0; i < matches->len; i++) {
+        DmenuMatch *m = &g_array_index(matches, DmenuMatch, i);
+        char *markup = NULL;
+        if (has_query) {
+            int pos[256];
+            int cnt = 0;
+            broot_fuzzy_score_q(&bq, m->text, pos, 256, &cnt);
+            markup = build_highlighted_markup(m->text, pos, cnt);
+        } else {
+            markup = g_markup_escape_text(m->text, -1);
+        }
+        GtkTreeIter iter;
+        gtk_list_store_insert_with_values(ctx->store, &iter, -1,
+                                          DMENU_COL_MARKUP, markup,
+                                          DMENU_COL_RAW, m->text,
+                                          -1);
+        g_free(markup);
+    }
+    g_array_free(matches, TRUE);
+
+    GtkTreeIter first;
+    if (gtk_tree_model_get_iter_first(GTK_TREE_MODEL(ctx->store), &first)) {
+        GtkTreePath *p = gtk_tree_model_get_path(GTK_TREE_MODEL(ctx->store), &first);
+        GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
+        gtk_tree_selection_select_path(sel, p);
+        gtk_tree_view_set_cursor(GTK_TREE_VIEW(ctx->tree_view), p, NULL, FALSE);
+        gtk_tree_view_scroll_to_cell(GTK_TREE_VIEW(ctx->tree_view), p, NULL, FALSE, 0, 0);
+        gtk_tree_path_free(p);
+    }
+}
+
+static void dmenu_accept_selected(DmenuCtx *ctx) {
+    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
+    GtkTreeModel *model = NULL;
+    GtkTreeIter iter;
+    if (!gtk_tree_selection_get_selected(sel, &model, &iter)) return;
+    char *raw = NULL;
+    gtk_tree_model_get(model, &iter, DMENU_COL_RAW, &raw, -1);
+    if (raw) {
+        g_free(ctx->selected);
+        ctx->selected = raw;
+        ctx->accepted = TRUE;
+        gtk_main_quit();
+    }
+}
+
+static void on_dmenu_entry_changed(GtkEditable *editable, gpointer data) {
+    DmenuCtx *ctx = data;
+    dmenu_populate(ctx, gtk_entry_get_text(GTK_ENTRY(editable)));
+}
+
+static void on_dmenu_row_activated(GtkTreeView *tv, GtkTreePath *path, GtkTreeViewColumn *col, gpointer data) {
+    (void)tv; (void)path; (void)col;
+    dmenu_accept_selected((DmenuCtx *)data);
+}
+
+static gboolean on_dmenu_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
+    (void)w;
+    DmenuCtx *ctx = data;
+    if (ev->keyval == GDK_KEY_Escape) {
+        ctx->accepted = FALSE;
+        gtk_main_quit();
+        return TRUE;
+    }
+    if (ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter) {
+        dmenu_accept_selected(ctx);
+        return TRUE;
+    }
+    guint arrow = translate_ctrl_hjkl_to_arrow(ev);
+    if (arrow == GDK_KEY_Left || arrow == GDK_KEY_Right) {
+        dispatch_arrow_to_widget(ctx->entry, arrow);
+        return TRUE;
+    }
+    guint nav_key = (arrow == GDK_KEY_Up || arrow == GDK_KEY_Down) ? arrow : ev->keyval;
+    if (nav_key == GDK_KEY_Up || nav_key == GDK_KEY_Down) {
+        GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
+        GtkTreeModel *model = GTK_TREE_MODEL(ctx->store);
+        GtkTreeIter iter;
+        if (gtk_tree_selection_get_selected(sel, NULL, &iter)) {
+            GtkTreePath *path = gtk_tree_model_get_path(model, &iter);
+            if (nav_key == GDK_KEY_Down) gtk_tree_path_next(path);
+            else gtk_tree_path_prev(path);
+            if (gtk_tree_model_get_iter(model, &iter, path)) {
+                gtk_tree_selection_select_path(sel, path);
+                gtk_tree_view_set_cursor(GTK_TREE_VIEW(ctx->tree_view), path, NULL, FALSE);
+                gtk_tree_view_scroll_to_cell(GTK_TREE_VIEW(ctx->tree_view), path, NULL, FALSE, 0, 0);
+            }
+            gtk_tree_path_free(path);
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static int run_dmenu_mode(const char *prompt) {
+    GPtrArray *items = g_ptr_array_new_with_free_func(g_free);
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t nread;
+    while ((nread = getline(&line, &cap, stdin)) > 0) {
+        while (nread > 0 && (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
+            line[--nread] = '\0';
+        }
+        if (nread > 0) {
+            g_ptr_array_add(items, g_strdup(line));
+        }
+    }
+    free(line);
+
+    if (items->len == 0) {
+        g_ptr_array_free(items, TRUE);
+        return 1;
+    }
+
+    DmenuCtx ctx = {0};
+    ctx.items = items;
+
+    const char *title = (prompt && prompt[0]) ? prompt : "Select";
+    ctx.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(ctx.window), title);
+    gtk_window_set_position(GTK_WINDOW(ctx.window), GTK_WIN_POS_CENTER);
+    gtk_window_set_default_size(GTK_WINDOW(ctx.window), 520, 320);
+    gtk_window_set_keep_above(GTK_WINDOW(ctx.window), TRUE);
+
+    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_container_set_border_width(GTK_CONTAINER(vbox), 10);
+    gtk_container_add(GTK_CONTAINER(ctx.window), vbox);
+
+    ctx.entry = gtk_search_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(ctx.entry), title);
+    gtk_box_pack_start(GTK_BOX(vbox), ctx.entry, FALSE, FALSE, 0);
+
+    ctx.store = gtk_list_store_new(DMENU_NUM_COLS, G_TYPE_STRING, G_TYPE_STRING);
+    ctx.tree_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(ctx.store));
+    gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(ctx.tree_view), FALSE);
+    gtk_tree_view_set_enable_search(GTK_TREE_VIEW(ctx.tree_view), FALSE);
+
+    GtkCellRenderer *renderer = gtk_cell_renderer_text_new();
+    g_object_set(renderer, "ellipsize", PANGO_ELLIPSIZE_END, NULL);
+    GtkTreeViewColumn *col = gtk_tree_view_column_new_with_attributes("Item", renderer, "markup", DMENU_COL_MARKUP, NULL);
+    gtk_tree_view_column_set_expand(col, TRUE);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(ctx.tree_view), col);
+
+    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_container_add(GTK_CONTAINER(scroll), ctx.tree_view);
+    gtk_box_pack_start(GTK_BOX(vbox), scroll, TRUE, TRUE, 0);
+
+    g_signal_connect(ctx.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+    g_signal_connect(ctx.window, "key-press-event", G_CALLBACK(on_dmenu_key_press), &ctx);
+    g_signal_connect(ctx.entry, "changed", G_CALLBACK(on_dmenu_entry_changed), &ctx);
+    g_signal_connect(ctx.tree_view, "row-activated", G_CALLBACK(on_dmenu_row_activated), &ctx);
+
+    dmenu_populate(&ctx, "");
+
+    gtk_widget_show_all(ctx.window);
+    gtk_widget_grab_focus(ctx.entry);
+    gtk_main();
+
+    int rc = 1;
+    if (ctx.accepted && ctx.selected) {
+        fprintf(stdout, "%s\n", ctx.selected);
+        fflush(stdout);
+        rc = 0;
+    }
+
+    g_free(ctx.selected);
+    g_ptr_array_free(items, TRUE);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
+    gboolean dmenu_mode = FALSE;
+    const char *dmenu_prompt = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--dmenu") == 0 || strcmp(argv[i], "-dmenu") == 0) {
+            dmenu_mode = TRUE;
+        } else if ((strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--prompt") == 0) && i + 1 < argc) {
+            dmenu_prompt = argv[++i];
+        }
+    }
+
     gtk_init(&argc, &argv);
+
+    GtkSettings *settings = gtk_settings_get_default();
+    if (settings) {
+        g_object_set(settings, "gtk-application-prefer-dark-theme", TRUE, NULL);
+    }
+
+    if (dmenu_mode) {
+        return run_dmenu_mode(dmenu_prompt);
+    }
 
     pthread_mutex_init(&app.state_mutex, NULL);
     g_mutex_init(&app.pixbuf_mutex);
@@ -7923,11 +8166,6 @@ int main(int argc, char **argv) {
     if (n_workers < 4) n_workers = 4;
     if (n_workers > 8) n_workers = 8;
     app.thread_pool = g_thread_pool_new(thumbnail_worker_thread, NULL, (gint)n_workers, FALSE, NULL);
-
-    GtkSettings *settings = gtk_settings_get_default();
-    if (settings) {
-        g_object_set(settings, "gtk-application-prefer-dark-theme", TRUE, NULL);
-    }
 
     load_config();
     build_ui();
