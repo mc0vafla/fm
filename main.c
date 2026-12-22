@@ -1952,42 +1952,195 @@ static GdkPixbuf *load_safe_icon(const char *icon_name, int size) {
     return pix;
 }
 
+static GdkPixbuf *load_first_available_icon(const char * const *names, int count, int size) {
+    for (int i = 0; i < count; i++) {
+        GdkPixbuf *pix = load_safe_icon(names[i], size);
+        if (pix) return pix;
+    }
+    return NULL;
+}
+
 static GdkPixbuf *get_cached_icon_by_ext(gboolean is_dir, const char *name, int size) {
     if (is_dir) {
-        GdkPixbuf *pix = load_safe_icon("folder", size);
-        if (!pix) pix = load_safe_icon("inode-directory", size);
-        return pix;
+        static const char * const dir_icons[] = {"folder", "inode-directory"};
+        return load_first_available_icon(dir_icons, 2, size);
     }
-    const char *icn = "text-x-generic";
+    static const char * const fallback_icons[] = {"text-x-generic"};
+    static const char * const img_icons[] = {"image-x-generic"};
+    static const char * const svg_icons[] = {"image-svg+xml", "image-x-generic"};
+    static const char * const audio_icons[] = {"audio-x-generic"};
+    static const char * const video_icons[] = {"video-x-generic"};
+    static const char * const archive_icons[] = {"package-x-generic", "application-x-archive"};
+    static const char * const iso_icons[] = {"application-x-cd-image", "media-optical", "drive-optical", "package-x-generic"};
+    static const char * const pkg_icons[] = {"application-x-executable", "package-x-generic"};
+    static const char * const appimage_icons[] = {"application-vnd.appimage", "application-x-executable", "package-x-generic"};
+    static const char * const db_icons[] = {"application-vnd.sqlite3", "server-database", "x-office-spreadsheet"};
+    static const char * const torrent_icons[] = {"application-x-bittorrent", "package-x-generic"};
+    static const char * const font_icons[] = {"font-x-generic", "application-x-font-ttf"};
+    static const char * const pdf_icons[] = {"application-pdf", "x-office-document"};
+    static const char * const doc_icons[] = {"x-office-document", "application-msword"};
+    static const char * const sheet_icons[] = {"x-office-spreadsheet"};
+    static const char * const pres_icons[] = {"x-office-presentation"};
+    static const char * const cert_icons[] = {"application-certificate", "security-high", "text-x-generic"};
+    static const char * const cad_icons[] = {"application-x-blender", "image-x-generic"};
+    static const char * const csrc_icons[] = {"text-x-csrc", "text-x-script"};
+    static const char * const cppsrc_icons[] = {"text-x-c++src", "text-x-csrc", "text-x-script"};
+    static const char * const script_icons[] = {"text-x-script", "text-x-generic"};
+    static const char * const html_icons[] = {"text-html", "text-x-script", "text-x-generic"};
+    static const char * const json_icons[] = {"application-json", "text-x-script", "text-x-generic"};
+    static const char * const md_icons[] = {"text-x-markdown", "text-x-generic"};
+
     if (name) {
         const char *ext = strrchr(name, '.');
-        if (g_ascii_strcasecmp(name, "Makefile") == 0 || g_ascii_strcasecmp(name, "CMakeLists.txt") == 0) {
-            icn = "text-x-script";
+        if (g_ascii_strcasecmp(name, "Makefile") == 0 ||
+            g_ascii_strcasecmp(name, "CMakeLists.txt") == 0 ||
+            g_ascii_strcasecmp(name, "Dockerfile") == 0 ||
+            g_ascii_strcasecmp(name, "meson.build") == 0) {
+            GdkPixbuf *p = load_first_available_icon(script_icons, 2, size);
+            if (p) return p;
         } else if (ext) {
-            if (g_ascii_strcasecmp(ext, ".png") == 0 || g_ascii_strcasecmp(ext, ".jpg") == 0 ||
-                g_ascii_strcasecmp(ext, ".jpeg") == 0 || g_ascii_strcasecmp(ext, ".gif") == 0 ||
-                g_ascii_strcasecmp(ext, ".webp") == 0 || g_ascii_strcasecmp(ext, ".bmp") == 0 ||
-                g_ascii_strcasecmp(ext, ".svg") == 0 || g_ascii_strcasecmp(ext, ".ico") == 0 ||
-                g_ascii_strcasecmp(ext, ".tiff") == 0 || g_ascii_strcasecmp(ext, ".tif") == 0) {
-                icn = "image-x-generic";
-            } else if (g_ascii_strcasecmp(ext, ".mp3") == 0 || g_ascii_strcasecmp(ext, ".flac") == 0 || g_ascii_strcasecmp(ext, ".wav") == 0) {
-                icn = "audio-x-generic";
-            } else if (g_ascii_strcasecmp(ext, ".mp4") == 0 || g_ascii_strcasecmp(ext, ".mkv") == 0 || g_ascii_strcasecmp(ext, ".avi") == 0) {
-                icn = "video-x-generic";
-            } else if (g_ascii_strcasecmp(ext, ".zip") == 0 || g_ascii_strcasecmp(ext, ".tar") == 0 || g_ascii_strcasecmp(ext, ".gz") == 0 || g_ascii_strcasecmp(ext, ".xz") == 0 || g_ascii_strcasecmp(ext, ".7z") == 0 || g_ascii_strcasecmp(ext, ".rar") == 0) {
-                icn = "package-x-generic";
-            } else if (g_ascii_strcasecmp(ext, ".c") == 0 || g_ascii_strcasecmp(ext, ".cpp") == 0 || g_ascii_strcasecmp(ext, ".h") == 0) {
-                icn = "text-x-csrc";
-            } else if (g_ascii_strcasecmp(ext, ".py") == 0 || g_ascii_strcasecmp(ext, ".sh") == 0) {
-                icn = "text-x-script";
+            if (g_ascii_strcasecmp(ext, ".iso") == 0 || g_ascii_strcasecmp(ext, ".img") == 0 ||
+                g_ascii_strcasecmp(ext, ".dmg") == 0 || g_ascii_strcasecmp(ext, ".qcow2") == 0 ||
+                g_ascii_strcasecmp(ext, ".vdi") == 0 || g_ascii_strcasecmp(ext, ".vmdk") == 0 ||
+                g_ascii_strcasecmp(ext, ".vhd") == 0 || g_ascii_strcasecmp(ext, ".nrg") == 0 ||
+                g_ascii_strcasecmp(ext, ".cue") == 0) {
+                GdkPixbuf *p = load_first_available_icon(iso_icons, 4, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".svg") == 0) {
+                GdkPixbuf *p = load_first_available_icon(svg_icons, 2, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".png") == 0 || g_ascii_strcasecmp(ext, ".jpg") == 0 ||
+                       g_ascii_strcasecmp(ext, ".jpeg") == 0 || g_ascii_strcasecmp(ext, ".gif") == 0 ||
+                       g_ascii_strcasecmp(ext, ".webp") == 0 || g_ascii_strcasecmp(ext, ".bmp") == 0 ||
+                       g_ascii_strcasecmp(ext, ".ico") == 0 || g_ascii_strcasecmp(ext, ".tiff") == 0 ||
+                       g_ascii_strcasecmp(ext, ".tif") == 0 || g_ascii_strcasecmp(ext, ".avif") == 0 ||
+                       g_ascii_strcasecmp(ext, ".heic") == 0 || g_ascii_strcasecmp(ext, ".jxl") == 0 ||
+                       g_ascii_strcasecmp(ext, ".psd") == 0 || g_ascii_strcasecmp(ext, ".xcf") == 0 ||
+                       g_ascii_strcasecmp(ext, ".kra") == 0 || g_ascii_strcasecmp(ext, ".eps") == 0 ||
+                       g_ascii_strcasecmp(ext, ".ai") == 0) {
+                GdkPixbuf *p = load_first_available_icon(img_icons, 1, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".mp3") == 0 || g_ascii_strcasecmp(ext, ".flac") == 0 ||
+                       g_ascii_strcasecmp(ext, ".wav") == 0 || g_ascii_strcasecmp(ext, ".ogg") == 0 ||
+                       g_ascii_strcasecmp(ext, ".opus") == 0 || g_ascii_strcasecmp(ext, ".m4a") == 0 ||
+                       g_ascii_strcasecmp(ext, ".aac") == 0 || g_ascii_strcasecmp(ext, ".wma") == 0 ||
+                       g_ascii_strcasecmp(ext, ".aiff") == 0 || g_ascii_strcasecmp(ext, ".mid") == 0 ||
+                       g_ascii_strcasecmp(ext, ".midi") == 0 || g_ascii_strcasecmp(ext, ".m3u") == 0 ||
+                       g_ascii_strcasecmp(ext, ".m3u8") == 0 || g_ascii_strcasecmp(ext, ".pls") == 0) {
+                GdkPixbuf *p = load_first_available_icon(audio_icons, 1, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".mp4") == 0 || g_ascii_strcasecmp(ext, ".mkv") == 0 ||
+                       g_ascii_strcasecmp(ext, ".avi") == 0 || g_ascii_strcasecmp(ext, ".mov") == 0 ||
+                       g_ascii_strcasecmp(ext, ".webm") == 0 || g_ascii_strcasecmp(ext, ".wmv") == 0 ||
+                       g_ascii_strcasecmp(ext, ".flv") == 0 || g_ascii_strcasecmp(ext, ".m4v") == 0 ||
+                       g_ascii_strcasecmp(ext, ".mpg") == 0 || g_ascii_strcasecmp(ext, ".mpeg") == 0 ||
+                       g_ascii_strcasecmp(ext, ".3gp") == 0) {
+                GdkPixbuf *p = load_first_available_icon(video_icons, 1, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".zip") == 0 || g_ascii_strcasecmp(ext, ".tar") == 0 ||
+                       g_ascii_strcasecmp(ext, ".gz") == 0 || g_ascii_strcasecmp(ext, ".tgz") == 0 ||
+                       g_ascii_strcasecmp(ext, ".bz2") == 0 || g_ascii_strcasecmp(ext, ".tbz2") == 0 ||
+                       g_ascii_strcasecmp(ext, ".xz") == 0 || g_ascii_strcasecmp(ext, ".txz") == 0 ||
+                       g_ascii_strcasecmp(ext, ".zst") == 0 || g_ascii_strcasecmp(ext, ".lz4") == 0 ||
+                       g_ascii_strcasecmp(ext, ".lzma") == 0 || g_ascii_strcasecmp(ext, ".7z") == 0 ||
+                       g_ascii_strcasecmp(ext, ".rar") == 0 || g_ascii_strcasecmp(ext, ".cab") == 0 ||
+                       g_ascii_strcasecmp(ext, ".cpio") == 0) {
+                GdkPixbuf *p = load_first_available_icon(archive_icons, 2, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".appimage") == 0) {
+                GdkPixbuf *p = load_first_available_icon(appimage_icons, 3, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".deb") == 0 || g_ascii_strcasecmp(ext, ".rpm") == 0 ||
+                       g_ascii_strcasecmp(ext, ".flatpak") == 0 || g_ascii_strcasecmp(ext, ".flatpakref") == 0 ||
+                       g_ascii_strcasecmp(ext, ".snap") == 0 || g_ascii_strcasecmp(ext, ".apk") == 0 ||
+                       g_ascii_strcasecmp(ext, ".exe") == 0 || g_ascii_strcasecmp(ext, ".msi") == 0 ||
+                       g_ascii_strcasecmp(ext, ".pkg") == 0 || g_ascii_strcasecmp(ext, ".bin") == 0 ||
+                       g_ascii_strcasecmp(ext, ".wasm") == 0) {
+                GdkPixbuf *p = load_first_available_icon(pkg_icons, 2, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".db") == 0 || g_ascii_strcasecmp(ext, ".sqlite") == 0 ||
+                       g_ascii_strcasecmp(ext, ".sqlite3") == 0 || g_ascii_strcasecmp(ext, ".sql") == 0 ||
+                       g_ascii_strcasecmp(ext, ".mdb") == 0) {
+                GdkPixbuf *p = load_first_available_icon(db_icons, 3, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".torrent") == 0) {
+                GdkPixbuf *p = load_first_available_icon(torrent_icons, 2, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".ttf") == 0 || g_ascii_strcasecmp(ext, ".otf") == 0 ||
+                       g_ascii_strcasecmp(ext, ".woff") == 0 || g_ascii_strcasecmp(ext, ".woff2") == 0 ||
+                       g_ascii_strcasecmp(ext, ".bdf") == 0 || g_ascii_strcasecmp(ext, ".pcf") == 0) {
+                GdkPixbuf *p = load_first_available_icon(font_icons, 2, size);
+                if (p) return p;
             } else if (g_ascii_strcasecmp(ext, ".pdf") == 0) {
-                icn = "x-office-document";
+                GdkPixbuf *p = load_first_available_icon(pdf_icons, 2, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".epub") == 0 || g_ascii_strcasecmp(ext, ".mobi") == 0 ||
+                       g_ascii_strcasecmp(ext, ".fb2") == 0 || g_ascii_strcasecmp(ext, ".djvu") == 0 ||
+                       g_ascii_strcasecmp(ext, ".cbr") == 0 || g_ascii_strcasecmp(ext, ".cbz") == 0 ||
+                       g_ascii_strcasecmp(ext, ".doc") == 0 || g_ascii_strcasecmp(ext, ".docx") == 0 ||
+                       g_ascii_strcasecmp(ext, ".odt") == 0 || g_ascii_strcasecmp(ext, ".rtf") == 0) {
+                GdkPixbuf *p = load_first_available_icon(doc_icons, 2, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".xls") == 0 || g_ascii_strcasecmp(ext, ".xlsx") == 0 ||
+                       g_ascii_strcasecmp(ext, ".ods") == 0 || g_ascii_strcasecmp(ext, ".csv") == 0 ||
+                       g_ascii_strcasecmp(ext, ".tsv") == 0) {
+                GdkPixbuf *p = load_first_available_icon(sheet_icons, 1, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".ppt") == 0 || g_ascii_strcasecmp(ext, ".pptx") == 0 ||
+                       g_ascii_strcasecmp(ext, ".odp") == 0) {
+                GdkPixbuf *p = load_first_available_icon(pres_icons, 1, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".pem") == 0 || g_ascii_strcasecmp(ext, ".crt") == 0 ||
+                       g_ascii_strcasecmp(ext, ".cer") == 0 || g_ascii_strcasecmp(ext, ".der") == 0 ||
+                       g_ascii_strcasecmp(ext, ".key") == 0 || g_ascii_strcasecmp(ext, ".pub") == 0 ||
+                       g_ascii_strcasecmp(ext, ".gpg") == 0 || g_ascii_strcasecmp(ext, ".asc") == 0 ||
+                       g_ascii_strcasecmp(ext, ".p12") == 0 || g_ascii_strcasecmp(ext, ".pfx") == 0) {
+                GdkPixbuf *p = load_first_available_icon(cert_icons, 3, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".blend") == 0 || g_ascii_strcasecmp(ext, ".obj") == 0 ||
+                       g_ascii_strcasecmp(ext, ".stl") == 0 || g_ascii_strcasecmp(ext, ".fbx") == 0 ||
+                       g_ascii_strcasecmp(ext, ".gltf") == 0 || g_ascii_strcasecmp(ext, ".glb") == 0 ||
+                       g_ascii_strcasecmp(ext, ".dae") == 0 || g_ascii_strcasecmp(ext, ".gcode") == 0) {
+                GdkPixbuf *p = load_first_available_icon(cad_icons, 2, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".c") == 0 || g_ascii_strcasecmp(ext, ".h") == 0) {
+                GdkPixbuf *p = load_first_available_icon(csrc_icons, 2, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".cpp") == 0 || g_ascii_strcasecmp(ext, ".cc") == 0 ||
+                       g_ascii_strcasecmp(ext, ".cxx") == 0 || g_ascii_strcasecmp(ext, ".hpp") == 0) {
+                GdkPixbuf *p = load_first_available_icon(cppsrc_icons, 3, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".html") == 0 || g_ascii_strcasecmp(ext, ".htm") == 0) {
+                GdkPixbuf *p = load_first_available_icon(html_icons, 3, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".json") == 0) {
+                GdkPixbuf *p = load_first_available_icon(json_icons, 3, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".md") == 0 || g_ascii_strcasecmp(ext, ".org") == 0) {
+                GdkPixbuf *p = load_first_available_icon(md_icons, 2, size);
+                if (p) return p;
+            } else if (g_ascii_strcasecmp(ext, ".py") == 0 || g_ascii_strcasecmp(ext, ".sh") == 0 ||
+                       g_ascii_strcasecmp(ext, ".bash") == 0 || g_ascii_strcasecmp(ext, ".zsh") == 0 ||
+                       g_ascii_strcasecmp(ext, ".fish") == 0 || g_ascii_strcasecmp(ext, ".lua") == 0 ||
+                       g_ascii_strcasecmp(ext, ".pl") == 0 || g_ascii_strcasecmp(ext, ".rb") == 0 ||
+                       g_ascii_strcasecmp(ext, ".js") == 0 || g_ascii_strcasecmp(ext, ".ts") == 0 ||
+                       g_ascii_strcasecmp(ext, ".jsx") == 0 || g_ascii_strcasecmp(ext, ".tsx") == 0 ||
+                       g_ascii_strcasecmp(ext, ".rs") == 0 || g_ascii_strcasecmp(ext, ".go") == 0 ||
+                       g_ascii_strcasecmp(ext, ".java") == 0 || g_ascii_strcasecmp(ext, ".kt") == 0 ||
+                       g_ascii_strcasecmp(ext, ".zig") == 0 || g_ascii_strcasecmp(ext, ".nim") == 0 ||
+                       g_ascii_strcasecmp(ext, ".css") == 0 || g_ascii_strcasecmp(ext, ".scss") == 0 ||
+                       g_ascii_strcasecmp(ext, ".toml") == 0 || g_ascii_strcasecmp(ext, ".yaml") == 0 ||
+                       g_ascii_strcasecmp(ext, ".yml") == 0 || g_ascii_strcasecmp(ext, ".xml") == 0 ||
+                       g_ascii_strcasecmp(ext, ".ini") == 0 || g_ascii_strcasecmp(ext, ".conf") == 0 ||
+                       g_ascii_strcasecmp(ext, ".cfg") == 0 || g_ascii_strcasecmp(ext, ".nix") == 0 ||
+                       g_ascii_strcasecmp(ext, ".patch") == 0 || g_ascii_strcasecmp(ext, ".diff") == 0 ||
+                       g_ascii_strcasecmp(ext, ".tex") == 0) {
+                GdkPixbuf *p = load_first_available_icon(script_icons, 2, size);
+                if (p) return p;
             }
         }
     }
-    GdkPixbuf *pix = load_safe_icon(icn, size);
-    if (!pix) pix = load_safe_icon("text-x-generic", size);
-    return pix;
+    return load_first_available_icon(fallback_icons, 1, size);
 }
 
 static GdkPixbuf *get_heavy_thumbnail(const char *full_path, int size) {
@@ -7280,19 +7433,67 @@ static gboolean apply_mounts_idle(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
-static gpointer mounts_load_worker(gpointer data) {
-    guint gen_id = GPOINTER_TO_UINT(data);
-    GList *entries = NULL;
+static GVolumeMonitor *fm_vol_monitor = NULL;
 
-    GVolumeMonitor *monitor = g_volume_monitor_get();
-    if (monitor) {
-        GList *mounts = g_volume_monitor_get_mounts(monitor);
+static void start_async_mounts_load(void);
+
+static void on_fm_mount_event(GVolumeMonitor *mon, gpointer arg, gpointer user_data) {
+    (void)mon;
+    (void)arg;
+    (void)user_data;
+    start_async_mounts_load();
+}
+
+static gboolean mount_path_exists(GList *entries, const char *path) {
+    for (GList *l = entries; l != NULL; l = l->next) {
+        MountEntry *e = l->data;
+        if (e->path && strcmp(e->path, path) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+static void scan_media_root_dir(GList **entries, const char *root_dir) {
+    if (!root_dir || !g_file_test(root_dir, G_FILE_TEST_IS_DIR)) return;
+    GDir *d = g_dir_open(root_dir, 0, NULL);
+    if (!d) return;
+    const char *fname;
+    while ((fname = g_dir_read_name(d)) != NULL) {
+        if (fname[0] == '.') continue;
+        char *full = g_build_filename(root_dir, fname, NULL);
+        if (g_file_test(full, G_FILE_TEST_IS_DIR) && !mount_path_exists(*entries, full)) {
+            MountEntry *e = g_new0(MountEntry, 1);
+            e->name = g_strdup(fname);
+            e->path = full;
+            e->mount = NULL;
+            *entries = g_list_prepend(*entries, e);
+        } else {
+            g_free(full);
+        }
+    }
+    g_dir_close(d);
+}
+
+static void start_async_mounts_load(void) {
+    app.bookmarks_gen++;
+    guint gen_id = app.bookmarks_gen;
+    if (!fm_vol_monitor) {
+        fm_vol_monitor = g_volume_monitor_get();
+        if (fm_vol_monitor) {
+            g_signal_connect(fm_vol_monitor, "mount-added", G_CALLBACK(on_fm_mount_event), NULL);
+            g_signal_connect(fm_vol_monitor, "mount-removed", G_CALLBACK(on_fm_mount_event), NULL);
+            g_signal_connect(fm_vol_monitor, "mount-changed", G_CALLBACK(on_fm_mount_event), NULL);
+            g_signal_connect(fm_vol_monitor, "volume-added", G_CALLBACK(on_fm_mount_event), NULL);
+            g_signal_connect(fm_vol_monitor, "volume-removed", G_CALLBACK(on_fm_mount_event), NULL);
+        }
+    }
+    GList *entries = NULL;
+    if (fm_vol_monitor) {
+        GList *mounts = g_volume_monitor_get_mounts(fm_vol_monitor);
         for (GList *l = mounts; l != NULL; l = l->next) {
             GMount *mount = G_MOUNT(l->data);
             GFile *root = g_mount_get_root(mount);
             char *path = root ? g_file_get_path(root) : NULL;
             char *name = g_mount_get_name(mount);
-
             if (path && name) {
                 MountEntry *e = g_new0(MountEntry, 1);
                 e->name = name;
@@ -7303,25 +7504,24 @@ static gpointer mounts_load_worker(gpointer data) {
                 g_free(path);
                 g_free(name);
             }
-
             if (root) g_object_unref(root);
             g_object_unref(mount);
         }
         g_list_free(mounts);
-        g_object_unref(monitor);
     }
-
+    const char *user = g_get_user_name();
+    if (user && user[0]) {
+        char *rm = g_build_filename("/run/media", user, NULL);
+        char *md = g_build_filename("/media", user, NULL);
+        scan_media_root_dir(&entries, rm);
+        scan_media_root_dir(&entries, md);
+        g_free(rm);
+        g_free(md);
+    }
     MountLoadResult *res = g_new0(MountLoadResult, 1);
     res->gen_id = gen_id;
     res->entries = g_list_reverse(entries);
-    g_idle_add(apply_mounts_idle, res);
-    return NULL;
-}
-
-static void start_async_mounts_load(void) {
-    app.bookmarks_gen++;
-    GThread *t = g_thread_new("mounts-loader", mounts_load_worker, GUINT_TO_POINTER(app.bookmarks_gen));
-    if (t) g_thread_unref(t);
+    apply_mounts_idle(res);
 }
 
 static void load_bookmarks(void) {
