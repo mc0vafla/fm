@@ -21,6 +21,9 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <strings.h>
 
 typedef enum {
     VIEW_MODE_LIST,
@@ -4912,646 +4915,1781 @@ static gboolean on_view_scroll_event(GtkWidget *widget, GdkEventScroll *ev, gpoi
     return FALSE;
 }
 
+
+/* ==========================================================================
+ * Shared bump arena & fast path helpers (used by sf-style search and da-style dua)
+ * ========================================================================== */
+
+#define FM_ARENA_BLOCK_SIZE (64u * 1024u)
+
+typedef struct FmArenaBlock {
+    struct FmArenaBlock *next;
+    size_t cap;
+    size_t used;
+    unsigned char data[];
+} FmArenaBlock;
+
 typedef struct {
-    char *rel_path;
+    FmArenaBlock *head;
+    FmArenaBlock *cur;
+} FmArena;
+
+static FmArenaBlock *fm_arena_new_block(size_t cap) {
+    FmArenaBlock *b = g_malloc(sizeof(FmArenaBlock) + cap);
+    b->next = NULL;
+    b->cap = cap;
+    b->used = 0;
+    return b;
+}
+
+static void *fm_arena_alloc(FmArena *a, size_t size, size_t align) {
+    if (!a->head) {
+        size_t need = size + align;
+        size_t cap = need > FM_ARENA_BLOCK_SIZE ? need : FM_ARENA_BLOCK_SIZE;
+        a->head = fm_arena_new_block(cap);
+        a->cur = a->head;
+    }
+    FmArenaBlock *b = a->cur;
+    size_t mask = align - 1;
+    size_t pos = (b->used + mask) & ~mask;
+    if (pos + size > b->cap) {
+        if (b->next && size <= b->next->cap) {
+            b = b->next;
+            b->used = 0;
+            a->cur = b;
+            pos = 0;
+        } else {
+            size_t need = size + align;
+            size_t cap = need > FM_ARENA_BLOCK_SIZE ? need : FM_ARENA_BLOCK_SIZE;
+            FmArenaBlock *nb = fm_arena_new_block(cap);
+            nb->next = b->next;
+            b->next = nb;
+            a->cur = nb;
+            b = nb;
+            pos = 0;
+        }
+    }
+    b->used = pos + size;
+    return b->data + pos;
+}
+
+static char *fm_arena_strdup_n(FmArena *a, const char *s, size_t len) {
+    char *p = fm_arena_alloc(a, len + 1, 1);
+    if (len > 0) memcpy(p, s, len);
+    p[len] = '\0';
+    return p;
+}
+
+static char *fm_arena_strdup(FmArena *a, const char *s) {
+    return fm_arena_strdup_n(a, s, strlen(s));
+}
+
+static void fm_arena_reset(FmArena *a) {
+    if (!a->head) return;
+    for (FmArenaBlock *b = a->head; b; b = b->next) {
+        if (b->used == 0) break;
+        b->used = 0;
+    }
+    a->cur = a->head;
+}
+
+static void fm_arena_free(FmArena *a) {
+    FmArenaBlock *b = a->head;
+    while (b) {
+        FmArenaBlock *next = b->next;
+        g_free(b);
+        b = next;
+    }
+    a->head = NULL;
+    a->cur = NULL;
+}
+
+static inline bool fm_is_dot_entry(const char *name) {
+    return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
+}
+
+static size_t fm_join_path_n(char *out, size_t out_sz, const char *dir, size_t dlen,
+                             const char *name, size_t nlen) {
+    if (out_sz == 0) return 0;
+    if (dlen == 1 && dir[0] == '/') {
+        size_t copy = nlen < out_sz - 2 ? nlen : out_sz - 2;
+        out[0] = '/';
+        memcpy(out + 1, name, copy);
+        out[1 + copy] = '\0';
+        return 1 + copy;
+    }
+    size_t pos = dlen < out_sz - 1 ? dlen : out_sz - 1;
+    memcpy(out, dir, pos);
+    if (pos < out_sz - 1) out[pos++] = '/';
+    size_t rem = out_sz - 1 - pos;
+    size_t copy = nlen < rem ? nlen : rem;
+    memcpy(out + pos, name, copy);
+    out[pos + copy] = '\0';
+    return pos + copy;
+}
+
+static void fm_join_path(char *out, size_t out_sz, const char *dir, const char *name) {
+    fm_join_path_n(out, out_sz, dir, strlen(dir), name, strlen(name));
+}
+
+/* ==========================================================================
+ * Broot Search Dialog — sf-style engine & tree view
+ * ========================================================================== */
+
+#define SF_MAX_SEARCH       256
+#define SF_MAX_TOKENS       32
+#define SF_MAX_DEPTH_SEARCH 8
+#define SF_MAX_SCAN_NODES   80000
+#define SF_MAX_SEARCH_HITS  1500
+#define SF_MAX_DEPTH_BITS   64
+#define SF_PEEK_ITEMS       3
+#define SF_MAX_WORKERS      8
+#define SF_LOCAL_Q_FLUSH    16
+
+static const unsigned char sf_ascii_lower[256] = {
+    0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+    0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f,
+    0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,0x29,0x2a,0x2b,0x2c,0x2d,0x2e,0x2f,
+    0x30,0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f,
+    0x40,0x61,0x62,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6c,0x6d,0x6e,0x6f,
+    0x70,0x71,0x72,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x5b,0x5c,0x5d,0x5e,0x5f,
+    0x60,0x61,0x62,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6c,0x6d,0x6e,0x6f,
+    0x70,0x71,0x72,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x7b,0x7c,0x7d,0x7e,0x7f,
+    0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x8b,0x8c,0x8d,0x8e,0x8f,
+    0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f,
+    0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xa9,0xaa,0xab,0xac,0xad,0xae,0xaf,
+    0xb0,0xb1,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xbb,0xbc,0xbd,0xbe,0xbf,
+    0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xcb,0xcc,0xcd,0xce,0xcf,
+    0xd0,0xd1,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xdb,0xdc,0xdd,0xde,0xdf,
+    0xe0,0xe1,0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xeb,0xec,0xed,0xee,0xef,
+    0xf0,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe,0xff
+};
+
+enum {
+    SF_RF_DIR        = 1u << 0,
+    SF_RF_DIR_TARGET = 1u << 1,
+    SF_RF_SYMLINK    = 1u << 2,
+    SF_RF_HAS_MORE   = 1u << 3,
+    SF_RF_UNLISTED   = 1u << 4,
+    SF_RF_ROOT       = 1u << 5,
+    SF_RF_LAST       = 1u << 6
+};
+
+typedef struct {
+    const char *name;
+    const char *path;
+    const char *link_target;
+    uint64_t    branch_mask;
+    int         score;
+    int16_t     depth;
+    uint8_t     flags;
+} SfRow;
+
+typedef struct {
+    SfRow *items;
+    size_t len;
+    size_t cap;
+} SfRowList;
+
+typedef struct {
     char *name;
-    char *full_path;
-    goffset size;
-    gboolean is_dir;
-    guint32 name_off;
-} BrootIndexItem;
+    char *path;
+    char *link_target;
+    bool  is_dir;
+    bool  is_dir_target;
+    bool  is_symlink;
+} SfDirEntry;
 
 typedef struct {
-    BrootIndexItem *item;
-    int score;
-} BrootMatch;
+    uint16_t off;
+    uint16_t len;
+    uint16_t cp_off;
+    uint16_t cp_len;
+} SfQueryToken;
 
 typedef struct {
-    char *markup;
-    char *size_str;
-    char *full_path;
-    char *name;
-    gboolean is_dir;
-} BrootReadyRow;
+    char         raw[SF_MAX_SEARCH];
+    char         folded[SF_MAX_SEARCH];
+    uint32_t     cps[SF_MAX_SEARCH];
+    uint32_t     tok_cps[SF_MAX_SEARCH];
+    SfQueryToken tokens[SF_MAX_TOKENS];
+    uint16_t     raw_len;
+    uint16_t     cp_len;
+    uint16_t     ntokens;
+    bool         case_sens;
+    bool         is_ascii;
+} SfCompiledQuery;
 
 typedef struct {
-    gint ref_count;
-    pthread_mutex_t lock;
-    GPtrArray *items;
-    gboolean done;
-} BrootIndexStore;
+    const char *rel;
+    const char *path;
+    const char *link_target;
+    int         score;
+    uint16_t    name_off;
+    uint16_t    rel_len;
+    uint16_t    path_len;
+    uint8_t     flags;
+} SfSearchHit;
+
+typedef struct {
+    const char *dir_path;
+    const char *rel_prefix;
+    uint16_t    dir_len;
+    uint16_t    rel_len;
+    int16_t     depth;
+} SfQueueItem;
+
+typedef struct SfSNode {
+    const char     *name;
+    const char     *path;
+    const char     *link_target;
+    struct SfSNode *first_child;
+    struct SfSNode *next_sibling;
+    struct SfSNode **sorted_children;
+    uint32_t        name_len;
+    uint32_t        child_len;
+    int             self_score;
+    int             best_score;
+    uint8_t         flags;
+} SfSNode;
+
+typedef struct {
+    const SfSNode *parent;
+    SfSNode       *node;
+    uint32_t       hash;
+} SfHashSlot;
+
+typedef struct {
+    SfHashSlot *slots;
+    size_t      cap;
+    size_t      len;
+} SfSNodeMap;
+
+struct SfSearchPool;
+
+typedef struct {
+    struct SfSearchPool *pool;
+    FmArena              arena;
+    SfSearchHit         *hits;
+    size_t               hits_len;
+    size_t               hits_cap;
+    SfQueueItem         *local_q;
+    size_t               local_q_len;
+    size_t               local_q_cap;
+} SfWorkerArg;
+
+typedef struct SfSearchPool {
+    pthread_t       *threads;
+    SfWorkerArg     *args;
+    int              nworkers;
+    bool             initialized;
+    SfQueueItem     *q;
+    size_t           q_head;
+    size_t           q_tail;
+    size_t           q_cap;
+    int              active_workers;
+    int              workers_done;
+    int              scanned;
+    int              hits_total;
+    bool             stop;
+    bool             shutdown;
+    bool             include_hidden;
+    uint64_t         generation;
+    SfCompiledQuery  cq;
+    FmArena          tree_arena;
+    SfSNodeMap       node_map;
+    pthread_mutex_t  mu;
+    pthread_cond_t   cv_work;
+    pthread_cond_t   cv_done;
+} SfSearchPool;
 
 enum {
     BR_COL_ICON,
     BR_COL_MARKUP,
-    BR_COL_SIZE,
     BR_COL_FULL_PATH,
-    BR_COL_IS_DIR,
+    BR_COL_FLAGS,
     BR_NUM_COLS
 };
 
 typedef struct {
-    gint ref_count;
-    GtkWidget *dialog;
-    GtkWidget *entry;
-    GtkWidget *hidden_chk;
-    GtkWidget *tree_view;
+    GtkWidget    *dialog;
+    GtkWidget    *entry;
+    GtkWidget    *hidden_chk;
+    GtkWidget    *tree_view;
     GtkListStore *store;
-    GtkWidget *status_lbl;
+    GtkWidget    *status_lbl;
+    GtkWidget    *root_lbl;
 
-    char *root_dir;
-    gboolean include_hidden;
-    BrootIndexStore *index_store;
-    GCancellable *index_cancel;
-    GCancellable *search_cancel;
-    pthread_mutex_t lock;
-    guint search_gen;
-    guint debounce_id;
-    guint update_timer_id;
-    gboolean closed;
+    char          root[PATH_MAX];
+    char        **hist;
+    size_t        hist_len;
+    size_t        hist_cap;
+    bool          include_hidden;
+    FmArena       row_arena;
+    SfRowList     rows;
+    SfSearchPool  pool;
+    guint         debounce_id;
+    gboolean      closed;
 } BrootSearchCtx;
 
-static void free_broot_index_item(gpointer data) {
-    BrootIndexItem *it = data;
-    if (!it) return;
-    g_free(it->rel_path);
-    g_free(it->full_path);
-    g_free(it);
-}
-
-static void free_broot_ready_row(gpointer data) {
-    BrootReadyRow *r = data;
-    if (!r) return;
-    g_free(r->markup);
-    g_free(r->size_str);
-    g_free(r->full_path);
-    g_free(r->name);
-    g_free(r);
-}
-
-static BrootIndexStore *broot_index_store_new(void) {
-    BrootIndexStore *st = g_new0(BrootIndexStore, 1);
-    st->ref_count = 1;
-    pthread_mutex_init(&st->lock, NULL);
-    st->items = g_ptr_array_new_with_free_func(free_broot_index_item);
-    return st;
-}
-
-static BrootIndexStore *broot_index_store_ref(BrootIndexStore *st) {
-    if (st) g_atomic_int_inc(&st->ref_count);
-    return st;
-}
-
-static void broot_index_store_unref(BrootIndexStore *st) {
-    if (!st) return;
-    if (g_atomic_int_dec_and_test(&st->ref_count)) {
-        g_ptr_array_free(st->items, TRUE);
-        pthread_mutex_destroy(&st->lock);
-        g_free(st);
+static inline uint32_t sf_utf8_decode(const char *s, size_t *step) {
+    unsigned char c = (unsigned char)s[0];
+    if (c < 0x80) {
+        *step = 1;
+        return c;
     }
-}
-
-static BrootSearchCtx *broot_ctx_ref(BrootSearchCtx *ctx) {
-    if (ctx) g_atomic_int_inc(&ctx->ref_count);
-    return ctx;
-}
-
-static void broot_ctx_unref(BrootSearchCtx *ctx) {
-    if (!ctx) return;
-    if (g_atomic_int_dec_and_test(&ctx->ref_count)) {
-        if (ctx->index_store) broot_index_store_unref(ctx->index_store);
-        if (ctx->index_cancel) g_object_unref(ctx->index_cancel);
-        if (ctx->search_cancel) g_object_unref(ctx->search_cancel);
-        pthread_mutex_destroy(&ctx->lock);
-        g_free(ctx->root_dir);
-        g_free(ctx);
+    if ((c & 0xE0) == 0xC0 && s[1]) {
+        *step = 2;
+        return ((uint32_t)(c & 0x1F) << 6) | (uint32_t)((unsigned char)s[1] & 0x3F);
     }
+    if ((c & 0xF0) == 0xE0 && s[1] && s[2]) {
+        *step = 3;
+        return ((uint32_t)(c & 0x0F) << 12) |
+               ((uint32_t)((unsigned char)s[1] & 0x3F) << 6) |
+               (uint32_t)((unsigned char)s[2] & 0x3F);
+    }
+    if ((c & 0xF8) == 0xF0 && s[1] && s[2] && s[3]) {
+        *step = 4;
+        return ((uint32_t)(c & 0x07) << 18) |
+               ((uint32_t)((unsigned char)s[1] & 0x3F) << 12) |
+               ((uint32_t)((unsigned char)s[2] & 0x3F) << 6) |
+               (uint32_t)((unsigned char)s[3] & 0x3F);
+    }
+    *step = 1;
+    return c;
 }
 
-static int compare_broot_matches(gconstpointer a, gconstpointer b) {
-    const BrootMatch *ma = a;
-    const BrootMatch *mb = b;
-    if (ma->score != mb->score) return (mb->score > ma->score) ? 1 : -1;
-    if (ma->item->is_dir != mb->item->is_dir) return ma->item->is_dir ? -1 : 1;
-    return g_utf8_collate(ma->item->rel_path, mb->item->rel_path);
+static inline bool sf_cp_is_upper(uint32_t cp) {
+    if (cp >= 'A' && cp <= 'Z') return true;
+    if (cp >= 0x0410u && cp <= 0x042Fu) return true;
+    if (cp == 0x0401u) return true;
+    return false;
 }
 
-typedef struct {
-    BrootIndexStore *store;
-    GCancellable *cancel;
-    gboolean include_hidden;
-    char *abs_dir;
-    char *rel_prefix;
-} BrootSubdirTask;
+static inline uint32_t sf_cp_to_lower(uint32_t cp) {
+    if (cp >= 'A' && cp <= 'Z') return cp + 32u;
+    if (cp >= 0x0410u && cp <= 0x042Fu) return cp + 0x20u;
+    if (cp == 0x0401u) return 0x0451u;
+    return cp;
+}
 
-static void broot_walk_subtree(BrootIndexStore *store, GCancellable *cancel, gboolean include_hidden,
-                               const char *abs_dir, const char *rel_prefix) {
-    if (g_cancellable_is_cancelled(cancel)) return;
+static bool sf_query_is_case_sensitive(const char *q) {
+    const char *p = q;
+    while (*p) {
+        size_t step = 1;
+        uint32_t cp = sf_utf8_decode(p, &step);
+        if (sf_cp_is_upper(cp)) return true;
+        p += step;
+    }
+    return false;
+}
 
-    DIR *dir = opendir(abs_dir);
-    if (!dir) return;
-    int dfd = dirfd(dir);
+static inline bool sf_cp_eq(uint32_t a, uint32_t b, bool case_sens) {
+    return case_sens ? (a == b) : (sf_cp_to_lower(a) == sf_cp_to_lower(b));
+}
 
-    size_t abs_len = strlen(abs_dir);
-    gboolean abs_has_slash = (abs_len > 0 && abs_dir[abs_len - 1] == '/');
-    size_t rel_len = (rel_prefix && *rel_prefix) ? strlen(rel_prefix) : 0;
+static int sf_cmp_utf8_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        unsigned char ua = (unsigned char)*a;
+        unsigned char ub = (unsigned char)*b;
+        if (ua < 0x80 && ub < 0x80) {
+            unsigned char la = sf_ascii_lower[ua];
+            unsigned char lb = sf_ascii_lower[ub];
+            if (la != lb) return (la < lb) ? -1 : 1;
+            a++;
+            b++;
+            continue;
+        }
+        size_t sa = 1, sb = 1;
+        uint32_t ca = sf_cp_to_lower(sf_utf8_decode(a, &sa));
+        uint32_t cb = sf_cp_to_lower(sf_utf8_decode(b, &sb));
+        if (ca != cb) return (ca < cb) ? -1 : 1;
+        a += sa;
+        b += sb;
+    }
+    if (*a) return 1;
+    if (*b) return -1;
+    return 0;
+}
 
-    GPtrArray *batch = g_ptr_array_new();
-    GPtrArray *subdirs = g_ptr_array_new();
+static size_t sf_utf8_strlen_n(const char *s, size_t byte_len) {
+    size_t n = 0;
+    for (size_t i = 0; i < byte_len; i++) {
+        if (((unsigned char)s[i] & 0xC0) != 0x80) n++;
+    }
+    return n;
+}
 
-    struct dirent *ent;
-    while ((ent = readdir(dir)) != NULL) {
-        if (g_cancellable_is_cancelled(cancel)) break;
-        const char *name = ent->d_name;
-        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
-        if (!include_hidden && name[0] == '.') continue;
+static inline bool sf_is_sep_char(char c) {
+    return c == '/' || c == '\\' || c == ' ' || c == '.' || c == '_' || c == '-';
+}
 
-        gboolean is_dir = FALSE;
-        gboolean is_lnk = FALSE;
-        goffset sz = 0;
-        unsigned char dt = ent->d_type;
-        if (dt == DT_DIR) {
-            is_dir = TRUE;
-        } else {
-            struct stat st;
-            if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-                is_dir = S_ISDIR(st.st_mode);
-                is_lnk = S_ISLNK(st.st_mode);
-                sz = st.st_size;
+static inline bool sf_is_tok_sep(char c) {
+    return c == '/' || c == '\\' || c == ' ' || c == '.';
+}
+
+static void sf_compile_query(SfCompiledQuery *cq, const char *q) {
+    size_t qlen = strlen(q);
+    if (qlen >= SF_MAX_SEARCH) qlen = SF_MAX_SEARCH - 1;
+    memcpy(cq->raw, q, qlen);
+    cq->raw[qlen] = '\0';
+    cq->raw_len = (uint16_t)qlen;
+    cq->case_sens = false;
+    cq->is_ascii = true;
+    cq->cp_len = 0;
+    cq->ntokens = 0;
+
+    for (size_t i = 0; i < qlen; i++) {
+        unsigned char c = (unsigned char)cq->raw[i];
+        if (c >= 0x80) cq->is_ascii = false;
+        if (c >= 'A' && c <= 'Z') cq->case_sens = true;
+    }
+
+    if (!cq->is_ascii) {
+        size_t pos = 0;
+        while (pos < qlen) {
+            size_t step = 1;
+            uint32_t cp = sf_utf8_decode(cq->raw + pos, &step);
+            if (sf_cp_is_upper(cp)) cq->case_sens = true;
+            pos += step;
+        }
+    }
+
+    size_t pos = 0;
+    while (pos < qlen && cq->cp_len < SF_MAX_SEARCH - 1) {
+        size_t step = 1;
+        uint32_t cp = sf_utf8_decode(cq->raw + pos, &step);
+        cq->cps[cq->cp_len++] = cq->case_sens ? cp : sf_cp_to_lower(cp);
+        pos += step;
+    }
+
+    if (cq->is_ascii) {
+        for (size_t i = 0; i < qlen; i++) {
+            unsigned char c = (unsigned char)cq->raw[i];
+            cq->folded[i] = cq->case_sens ? (char)c : (char)sf_ascii_lower[c];
+        }
+        cq->folded[qlen] = '\0';
+    } else {
+        memcpy(cq->folded, cq->raw, qlen + 1);
+    }
+
+    size_t tpos = 0;
+    uint16_t tok_cp_pos = 0;
+    while (tpos < qlen && cq->ntokens < SF_MAX_TOKENS) {
+        while (tpos < qlen && sf_is_tok_sep(cq->raw[tpos])) tpos++;
+        if (tpos >= qlen) break;
+        size_t start = tpos;
+        uint16_t cp_start = tok_cp_pos;
+        while (tpos < qlen && !sf_is_tok_sep(cq->raw[tpos])) {
+            size_t step = 1;
+            uint32_t cp = sf_utf8_decode(cq->raw + tpos, &step);
+            if (tok_cp_pos < SF_MAX_SEARCH - 1) {
+                cq->tok_cps[tok_cp_pos++] = cq->case_sens ? cp : sf_cp_to_lower(cp);
             }
+            tpos += step;
         }
-
-        size_t nlen = strlen(name);
-        char *full_path = g_malloc(abs_len + (abs_has_slash ? 0 : 1) + nlen + 1);
-        memcpy(full_path, abs_dir, abs_len);
-        size_t foff = abs_len;
-        if (!abs_has_slash) full_path[foff++] = '/';
-        memcpy(full_path + foff, name, nlen + 1);
-
-        char *rel_path;
-        guint32 name_off;
-        if (rel_len > 0) {
-            rel_path = g_malloc(rel_len + 1 + nlen + 1);
-            memcpy(rel_path, rel_prefix, rel_len);
-            rel_path[rel_len] = '/';
-            memcpy(rel_path + rel_len + 1, name, nlen + 1);
-            name_off = (guint32)(rel_len + 1);
-        } else {
-            rel_path = g_malloc(nlen + 1);
-            memcpy(rel_path, name, nlen + 1);
-            name_off = 0;
-        }
-
-        BrootIndexItem *it = g_new(BrootIndexItem, 1);
-        it->rel_path = rel_path;
-        it->name = rel_path + name_off;
-        it->full_path = full_path;
-        it->size = sz;
-        it->is_dir = is_dir;
-        it->name_off = name_off;
-        g_ptr_array_add(batch, it);
-
-        if (is_dir && !is_lnk) {
-            g_ptr_array_add(subdirs, it);
-        }
+        SfQueryToken *tk = &cq->tokens[cq->ntokens++];
+        tk->off = (uint16_t)start;
+        tk->len = (uint16_t)(tpos - start);
+        tk->cp_off = cp_start;
+        tk->cp_len = (uint16_t)(tok_cp_pos - cp_start);
     }
-    closedir(dir);
-
-    gboolean limit_hit = FALSE;
-    if (batch->len > 0) {
-        pthread_mutex_lock(&store->lock);
-        for (guint i = 0; i < batch->len; i++) {
-            BrootIndexItem *it = g_ptr_array_index(batch, i);
-            if (store->items->len < 120000) {
-                g_ptr_array_add(store->items, it);
-            } else {
-                limit_hit = TRUE;
-                free_broot_index_item(it);
-            }
-        }
-        pthread_mutex_unlock(&store->lock);
-    }
-    g_ptr_array_free(batch, TRUE);
-
-    if (!limit_hit) {
-        for (guint i = 0; i < subdirs->len; i++) {
-            if (g_cancellable_is_cancelled(cancel)) break;
-            BrootIndexItem *sd = g_ptr_array_index(subdirs, i);
-            broot_walk_subtree(store, cancel, include_hidden, sd->full_path, sd->rel_path);
-        }
-    }
-    g_ptr_array_free(subdirs, TRUE);
 }
 
-static void broot_pool_worker(gpointer data, gpointer user_data) {
-    (void)user_data;
-    BrootSubdirTask *task = data;
-    if (!g_cancellable_is_cancelled(task->cancel)) {
-        broot_walk_subtree(task->store, task->cancel, task->include_hidden, task->abs_dir, task->rel_prefix);
+static const char *sf_find_substr_ascii(const char *hay, size_t hlen,
+                                        const char *ndl, size_t nlen,
+                                        bool case_sens) {
+    if (nlen == 0) return hay;
+    if (nlen > hlen) return NULL;
+    size_t limit = hlen - nlen;
+    unsigned char first = (unsigned char)ndl[0];
+    if (case_sens) {
+        const char *p = hay;
+        const char *end = hay + limit + 1;
+        while (p < end) {
+            const char *m = memchr(p, (int)first, (size_t)(end - p));
+            if (!m) return NULL;
+            if (nlen == 1 || memcmp(m + 1, ndl + 1, nlen - 1) == 0) return m;
+            p = m + 1;
+        }
+        return NULL;
     }
-    broot_index_store_unref(task->store);
-    g_object_unref(task->cancel);
-    g_free(task->abs_dir);
-    g_free(task->rel_prefix);
-    g_free(task);
-}
-
-typedef struct {
-    BrootSearchCtx *ctx;
-    BrootIndexStore *store;
-    GCancellable *cancel;
-    char *root_dir;
-    gboolean include_hidden;
-} BrootIndexerArgs;
-
-static gpointer broot_indexer_coordinator(gpointer data) {
-    BrootIndexerArgs *args = data;
-    DIR *dir = opendir(args->root_dir);
-    if (dir) {
-        int dfd = dirfd(dir);
-        GPtrArray *top_batch = g_ptr_array_new();
-        GPtrArray *top_subdirs = g_ptr_array_new();
-
-        struct dirent *ent;
-        while ((ent = readdir(dir)) != NULL) {
-            if (g_cancellable_is_cancelled(args->cancel)) break;
-            const char *name = ent->d_name;
-            if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
-            if (!args->include_hidden && name[0] == '.') continue;
-
-            gboolean is_dir = FALSE;
-            gboolean is_lnk = FALSE;
-            goffset sz = 0;
-            unsigned char dt = ent->d_type;
-            if (dt == DT_DIR) {
-                is_dir = TRUE;
-            } else {
-                struct stat st;
-                if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-                    is_dir = S_ISDIR(st.st_mode);
-                    is_lnk = S_ISLNK(st.st_mode);
-                    sz = st.st_size;
-                }
-            }
-
-            size_t nlen = strlen(name);
-            char *rel_path = g_malloc(nlen + 1);
-            memcpy(rel_path, name, nlen + 1);
-
-            BrootIndexItem *it = g_new(BrootIndexItem, 1);
-            it->rel_path = rel_path;
-            it->name = rel_path;
-            it->full_path = g_build_filename(args->root_dir, name, NULL);
-            it->size = sz;
-            it->is_dir = is_dir;
-            it->name_off = 0;
-            g_ptr_array_add(top_batch, it);
-
-            if (is_dir && !is_lnk) {
-                g_ptr_array_add(top_subdirs, it);
-            }
+    for (size_t i = 0; i <= limit; i++) {
+        if (sf_ascii_lower[(unsigned char)hay[i]] != first) continue;
+        size_t j = 1;
+        while (j < nlen && sf_ascii_lower[(unsigned char)hay[i + j]] == (unsigned char)ndl[j]) {
+            j++;
         }
-        closedir(dir);
-
-        if (top_batch->len > 0) {
-            pthread_mutex_lock(&args->store->lock);
-            for (guint i = 0; i < top_batch->len; i++) {
-                g_ptr_array_add(args->store->items, g_ptr_array_index(top_batch, i));
-            }
-            pthread_mutex_unlock(&args->store->lock);
-        }
-        g_ptr_array_free(top_batch, TRUE);
-
-        int num_cores = g_get_num_processors();
-        int tc = (num_cores > 2) ? (num_cores > 8 ? 8 : num_cores) : 2;
-        GThreadPool *pool = g_thread_pool_new(broot_pool_worker, NULL, tc, FALSE, NULL);
-        for (guint i = 0; i < top_subdirs->len; i++) {
-            if (g_cancellable_is_cancelled(args->cancel)) break;
-            BrootIndexItem *sd = g_ptr_array_index(top_subdirs, i);
-            BrootSubdirTask *t = g_new0(BrootSubdirTask, 1);
-            t->store = broot_index_store_ref(args->store);
-            t->cancel = g_object_ref(args->cancel);
-            t->include_hidden = args->include_hidden;
-            t->abs_dir = g_strdup(sd->full_path);
-            t->rel_prefix = g_strdup(sd->rel_path);
-            g_thread_pool_push(pool, t, NULL);
-        }
-        g_ptr_array_free(top_subdirs, TRUE);
-        g_thread_pool_free(pool, FALSE, TRUE);
+        if (j == nlen) return hay + i;
     }
-
-    pthread_mutex_lock(&args->store->lock);
-    args->store->done = TRUE;
-    pthread_mutex_unlock(&args->store->lock);
-
-    broot_index_store_unref(args->store);
-    g_object_unref(args->cancel);
-    broot_ctx_unref(args->ctx);
-    g_free(args->root_dir);
-    g_free(args);
     return NULL;
 }
 
-typedef struct {
-    BrootSearchCtx *ctx;
-    guint gen;
-    GPtrArray *rows;
-    guint total_indexed;
-    guint total_matches;
-    gboolean indexing_done;
-} BrootSearchResult;
-
-static gboolean apply_broot_results_idle(gpointer data) {
-    BrootSearchResult *res = data;
-    BrootSearchCtx *ctx = res->ctx;
-
-    if (!ctx->closed && res->gen == ctx->search_gen && ctx->store && GTK_IS_LIST_STORE(ctx->store)) {
-        gtk_list_store_clear(ctx->store);
-        for (guint i = 0; i < res->rows->len; i++) {
-            BrootReadyRow *r = g_ptr_array_index(res->rows, i);
-            GdkPixbuf *pix = get_cached_icon_by_ext(r->is_dir, r->name, 18);
-            GtkTreeIter iter;
-            gtk_list_store_insert_with_values(ctx->store, &iter, -1,
-                                              BR_COL_ICON, pix,
-                                              BR_COL_MARKUP, r->markup,
-                                              BR_COL_SIZE, r->size_str,
-                                              BR_COL_FULL_PATH, r->full_path,
-                                              BR_COL_IS_DIR, r->is_dir,
-                                              -1);
-            if (pix) g_object_unref(pix);
+static const char *sf_find_substr_cps(const char *hay, const uint32_t *ndl_cps,
+                                      size_t ncp, bool case_sens, size_t *match_bytes) {
+    if (ncp == 0) {
+        if (match_bytes) *match_bytes = 0;
+        return hay;
+    }
+    uint32_t first = ndl_cps[0];
+    for (const char *h = hay; *h; ) {
+        size_t sh = 1;
+        uint32_t ch = sf_utf8_decode(h, &sh);
+        uint32_t cf = case_sens ? ch : sf_cp_to_lower(ch);
+        if (cf == first) {
+            const char *hp = h + sh;
+            size_t k = 1;
+            while (k < ncp && *hp) {
+                size_t s2 = 1;
+                uint32_t c2 = sf_utf8_decode(hp, &s2);
+                if ((case_sens ? c2 : sf_cp_to_lower(c2)) != ndl_cps[k]) break;
+                hp += s2;
+                k++;
+            }
+            if (k == ncp) {
+                if (match_bytes) *match_bytes = (size_t)(hp - h);
+                return h;
+            }
         }
+        h += sh;
+    }
+    return NULL;
+}
 
-        GtkTreeIter first;
-        if (gtk_tree_model_get_iter_first(GTK_TREE_MODEL(ctx->store), &first)) {
-            GtkTreePath *p = gtk_tree_model_get_path(GTK_TREE_MODEL(ctx->store), &first);
-            GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
-            gtk_tree_selection_select_path(sel, p);
-            gtk_tree_view_set_cursor(GTK_TREE_VIEW(ctx->tree_view), p, NULL, FALSE);
-            gtk_tree_path_free(p);
+static const char *sf_find_substr_smart(const char *haystack, const char *needle,
+                                        bool case_sens, size_t *match_bytes) {
+    if (!needle || !*needle) {
+        if (match_bytes) *match_bytes = 0;
+        return haystack;
+    }
+    for (const char *h = haystack; *h; ) {
+        const char *hp = h;
+        const char *np = needle;
+        while (*hp && *np) {
+            size_t sh = 1, sn = 1;
+            uint32_t ch = sf_utf8_decode(hp, &sh);
+            uint32_t cn = sf_utf8_decode(np, &sn);
+            if (!sf_cp_eq(ch, cn, case_sens)) break;
+            hp += sh;
+            np += sn;
         }
+        if (*np == '\0') {
+            if (match_bytes) *match_bytes = (size_t)(hp - h);
+            return h;
+        }
+        size_t step = 1;
+        (void)sf_utf8_decode(h, &step);
+        h += step;
+    }
+    return NULL;
+}
 
-        char status_buf[256];
-        snprintf(status_buf, sizeof(status_buf), "%s: %u items | Matches: %u%s",
-                 res->indexing_done ? "Indexed" : "Indexing...",
-                 res->total_indexed,
-                 res->total_matches,
-                 res->total_matches > 200 ? " (showing top 200)" : "");
-        gtk_label_set_text(GTK_LABEL(ctx->status_lbl), status_buf);
+static int sf_fuzzy_score_str_ascii(const char *text, size_t tlen,
+                                    const char *folded_q, size_t qlen,
+                                    int base_bonus, bool case_sens) {
+    if (qlen == 0) return 1;
+    if (qlen > tlen) return 0;
+
+    const char *sub = sf_find_substr_ascii(text, tlen, folded_q, qlen, case_sens);
+    if (sub) {
+        int score = 300 + base_bonus;
+        if (sub == text) score += 100;
+        else if (sf_is_sep_char(sub[-1])) score += 50;
+        score -= (int)sf_utf8_strlen_n(text, tlen);
+        return score > 1 ? score : 1;
     }
 
-    g_ptr_array_free(res->rows, TRUE);
-    broot_ctx_unref(ctx);
-    g_free(res);
+    int score = base_bonus;
+    int consec = 0;
+    size_t qi = 0;
+    size_t prev_end = (size_t)-1;
+
+    for (size_t i = 0; i < tlen && qi < qlen; i++) {
+        unsigned char c = (unsigned char)text[i];
+        unsigned char fc = case_sens ? c : sf_ascii_lower[c];
+        if (fc == (unsigned char)folded_q[qi]) {
+            score += 12;
+            if (prev_end == i) {
+                consec++;
+                score += 18 * consec;
+            } else {
+                consec = 0;
+            }
+            if (i == 0 || sf_is_sep_char(text[i - 1])) {
+                score += 16;
+            }
+            prev_end = i + 1;
+            qi++;
+        }
+    }
+
+    if (qi != qlen) return 0;
+    score -= (int)(sf_utf8_strlen_n(text, tlen) / 3);
+    return score > 1 ? score : 1;
+}
+
+static int sf_fuzzy_score_str_utf8(const char *text, size_t tlen,
+                                   const uint32_t *q_cps, size_t q_len,
+                                   int base_bonus, bool case_sens) {
+    if (q_len == 0) return 1;
+
+    size_t match_bytes = 0;
+    const char *sub = sf_find_substr_cps(text, q_cps, q_len, case_sens, &match_bytes);
+    if (sub) {
+        int score = 300 + base_bonus;
+        if (sub == text) score += 100;
+        else if (sf_is_sep_char(sub[-1])) score += 50;
+        score -= (int)sf_utf8_strlen_n(text, tlen);
+        return score > 1 ? score : 1;
+    }
+
+    int score = base_bonus;
+    int consec = 0;
+    const char *p = text;
+    const char *end = text + tlen;
+    size_t qi = 0;
+    const char *prev_end = NULL;
+
+    while (p < end && qi < q_len) {
+        size_t sp = 1;
+        uint32_t cp = sf_utf8_decode(p, &sp);
+        uint32_t cf = case_sens ? cp : sf_cp_to_lower(cp);
+        if (cf == q_cps[qi]) {
+            score += 12;
+            if (prev_end && p == prev_end) {
+                consec++;
+                score += 18 * consec;
+            } else {
+                consec = 0;
+            }
+            if (p == text || sf_is_sep_char(p[-1])) {
+                score += 16;
+            }
+            prev_end = p + sp;
+            qi++;
+        }
+        p += sp;
+    }
+
+    if (qi != q_len) return 0;
+    score -= (int)(sf_utf8_strlen_n(text, tlen) / 3);
+    return score > 1 ? score : 1;
+}
+
+static int sf_fuzzy_score_entry_compiled(const char *rel_path, size_t rel_len,
+                                         const char *name, size_t name_len,
+                                         const SfCompiledQuery *cq) {
+    if (cq->raw_len == 0) return 1;
+
+    bool has_prefix = (rel_path != name);
+    int sc;
+
+    if (cq->is_ascii) {
+        sc = sf_fuzzy_score_str_ascii(name, name_len, cq->folded, cq->raw_len, 120, cq->case_sens);
+        if (sc > 0) return sc;
+        if (!has_prefix) return 0;
+
+        sc = sf_fuzzy_score_str_ascii(rel_path, rel_len, cq->folded, cq->raw_len, 0, cq->case_sens);
+        if (sc > 0) return sc;
+
+        if (cq->ntokens == 0) return 0;
+
+        int total = 0;
+        const char *cursor = rel_path;
+        const char *rend = rel_path + rel_len;
+        for (uint16_t t = 0; t < cq->ntokens; t++) {
+            const SfQueryToken *tk = &cq->tokens[t];
+            const char *tok = cq->folded + tk->off;
+            size_t tlen = tk->len;
+            size_t rem = (size_t)(rend - cursor);
+            const char *hit = sf_find_substr_ascii(cursor, rem, tok, tlen, cq->case_sens);
+            if (hit) {
+                int bonus = (hit == cursor || sf_is_sep_char(hit[-1])) ? 40 : 15;
+                total += 80 + bonus;
+                cursor = hit + tlen;
+            } else {
+                const char *p = cursor;
+                size_t qi = 0;
+                const char *prev_end = NULL;
+                int sub_sc = 0;
+                while (p < rend && qi < tlen) {
+                    unsigned char c = (unsigned char)*p;
+                    unsigned char fc = cq->case_sens ? c : sf_ascii_lower[c];
+                    if (fc == (unsigned char)tok[qi]) {
+                        sub_sc += 10;
+                        if (prev_end && p == prev_end) sub_sc += 12;
+                        if (p == rel_path || sf_is_sep_char(p[-1])) sub_sc += 10;
+                        prev_end = p + 1;
+                        qi++;
+                    }
+                    p++;
+                }
+                if (qi != tlen) return 0;
+                total += sub_sc;
+                cursor = p;
+            }
+        }
+        total -= (int)(sf_utf8_strlen_n(rel_path, rel_len) / 4);
+        return total > 1 ? total : 1;
+    }
+
+    sc = sf_fuzzy_score_str_utf8(name, name_len, cq->cps, cq->cp_len, 120, cq->case_sens);
+    if (sc > 0) return sc;
+    if (!has_prefix) return 0;
+
+    sc = sf_fuzzy_score_str_utf8(rel_path, rel_len, cq->cps, cq->cp_len, 0, cq->case_sens);
+    if (sc > 0) return sc;
+
+    if (cq->ntokens == 0) return 0;
+
+    int total = 0;
+    const char *cursor = rel_path;
+    const char *rend = rel_path + rel_len;
+    for (uint16_t t = 0; t < cq->ntokens; t++) {
+        const SfQueryToken *tk = &cq->tokens[t];
+        const uint32_t *tcps = cq->tok_cps + tk->cp_off;
+        size_t tcp_len = tk->cp_len;
+        size_t match_bytes = 0;
+        const char *hit = sf_find_substr_cps(cursor, tcps, tcp_len, cq->case_sens, &match_bytes);
+        if (hit) {
+            int bonus = (hit == cursor || sf_is_sep_char(hit[-1])) ? 40 : 15;
+            total += 80 + bonus;
+            cursor = hit + match_bytes;
+        } else {
+            const char *p = cursor;
+            size_t qi = 0;
+            const char *prev_end = NULL;
+            int sub_sc = 0;
+            while (p < rend && qi < tcp_len) {
+                size_t sp = 1;
+                uint32_t cp = sf_utf8_decode(p, &sp);
+                if ((cq->case_sens ? cp : sf_cp_to_lower(cp)) == tcps[qi]) {
+                    sub_sc += 10;
+                    if (prev_end && p == prev_end) sub_sc += 12;
+                    if (p == rel_path || sf_is_sep_char(p[-1])) sub_sc += 10;
+                    prev_end = p + sp;
+                    qi++;
+                }
+                p += sp;
+            }
+            if (qi != tcp_len) return 0;
+            total += sub_sc;
+            cursor = p;
+        }
+    }
+    total -= (int)(sf_utf8_strlen_n(rel_path, rel_len) / 4);
+    return total > 1 ? total : 1;
+}
+
+static SfRow *sf_row_list_push(SfRowList *rl) {
+    if (rl->len == rl->cap) {
+        rl->cap = rl->cap ? rl->cap * 2 : 256;
+        rl->items = g_realloc(rl->items, rl->cap * sizeof(SfRow));
+    }
+    SfRow *r = &rl->items[rl->len++];
+    memset(r, 0, sizeof(*r));
+    return r;
+}
+
+static int sf_cmp_dir_entry(const void *a, const void *b) {
+    const SfDirEntry *ea = (const SfDirEntry *)a;
+    const SfDirEntry *eb = (const SfDirEntry *)b;
+    return sf_cmp_utf8_ci(ea->name, eb->name);
+}
+
+static SfDirEntry *sf_read_dir_sorted(const char *dir_path, bool include_hidden,
+                                      size_t *out_count, FmArena *a) {
+    *out_count = 0;
+    DIR *dp = opendir(dir_path);
+    if (!dp) return NULL;
+
+    size_t dlen = strlen(dir_path);
+    size_t cap = 32;
+    size_t len = 0;
+    SfDirEntry *list = g_malloc(cap * sizeof(SfDirEntry));
+
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *dname = de->d_name;
+        if (fm_is_dot_entry(dname)) continue;
+        if (!include_hidden && dname[0] == '.') continue;
+        if (len == cap) {
+            cap *= 2;
+            list = g_realloc(list, cap * sizeof(SfDirEntry));
+        }
+
+        size_t nlen = strlen(dname);
+        char full[PATH_MAX];
+        size_t flen = fm_join_path_n(full, sizeof(full), dir_path, dlen, dname, nlen);
+
+        bool is_dir = false;
+        bool is_symlink = false;
+        bool is_dir_target = false;
+        bool type_known = false;
+
+#if defined(DT_DIR) && defined(DT_REG) && defined(DT_LNK)
+        if (de->d_type == DT_DIR) {
+            is_dir = true;
+            is_dir_target = true;
+            type_known = true;
+        } else if (de->d_type == DT_REG) {
+            type_known = true;
+        } else if (de->d_type == DT_LNK) {
+            is_symlink = true;
+            type_known = true;
+        }
+#endif
+        if (!type_known) {
+            struct stat lst;
+            if (lstat(full, &lst) != 0) continue;
+            is_dir = S_ISDIR(lst.st_mode);
+            is_symlink = S_ISLNK(lst.st_mode);
+            is_dir_target = is_dir;
+        }
+
+        SfDirEntry *e = &list[len++];
+        e->name = fm_arena_strdup_n(a, dname, nlen);
+        e->path = fm_arena_strdup_n(a, full, flen);
+        e->is_symlink = is_symlink;
+        e->is_dir = is_dir;
+        e->is_dir_target = is_dir_target;
+        e->link_target = NULL;
+
+        if (is_symlink) {
+            char target[PATH_MAX];
+            ssize_t r = readlink(full, target, sizeof(target) - 1);
+            if (r > 0) {
+                target[r] = '\0';
+                e->link_target = fm_arena_strdup_n(a, target, (size_t)r);
+            }
+            struct stat tst;
+            if (stat(full, &tst) == 0 && S_ISDIR(tst.st_mode)) {
+                e->is_dir_target = true;
+            }
+        }
+    }
+    closedir(dp);
+
+    if (len > 1) {
+        qsort(list, len, sizeof(SfDirEntry), sf_cmp_dir_entry);
+    }
+    *out_count = len;
+    return list;
+}
+
+static bool sf_dir_has_children(const char *dir_path, bool include_hidden) {
+    DIR *dp = opendir(dir_path);
+    if (!dp) return false;
+    struct dirent *de;
+    bool found = false;
+    while ((de = readdir(dp)) != NULL) {
+        if (fm_is_dot_entry(de->d_name)) continue;
+        if (!include_hidden && de->d_name[0] == '.') continue;
+        found = true;
+        break;
+    }
+    closedir(dp);
+    return found;
+}
+
+static void sf_build_browse_dir(BrootSearchCtx *ctx, const char *dir_path, int depth,
+                                uint64_t mask, int max_items) {
+    FmArena tmp = {0};
+    size_t count = 0;
+    SfDirEntry *entries = sf_read_dir_sorted(dir_path, ctx->include_hidden, &count, &tmp);
+    if (!entries || count == 0) {
+        g_free(entries);
+        fm_arena_free(&tmp);
+        return;
+    }
+
+    bool show_unlisted = (max_items > 0 && (int)count > max_items);
+    size_t limit = show_unlisted ? (size_t)max_items : count;
+
+    for (size_t i = 0; i < limit; i++) {
+        SfDirEntry *e = &entries[i];
+        bool is_last = (!show_unlisted && i == limit - 1);
+
+        SfRow *r = sf_row_list_push(&ctx->rows);
+        r->name = fm_arena_strdup(&ctx->row_arena, e->name);
+        r->path = fm_arena_strdup(&ctx->row_arena, e->path);
+        r->link_target = e->link_target ? fm_arena_strdup(&ctx->row_arena, e->link_target) : NULL;
+        r->depth = (int16_t)depth;
+        r->branch_mask = mask;
+        if (e->is_dir) r->flags |= SF_RF_DIR;
+        if (e->is_dir_target) r->flags |= SF_RF_DIR_TARGET;
+        if (e->is_symlink) r->flags |= SF_RF_SYMLINK;
+        if (is_last) r->flags |= SF_RF_LAST;
+
+        if (e->is_dir && !e->is_symlink) {
+            if (depth == 0) {
+                uint64_t next_mask = mask;
+                if (!is_last && depth < SF_MAX_DEPTH_BITS)
+                    next_mask |= (UINT64_C(1) << depth);
+                sf_build_browse_dir(ctx, e->path, depth + 1, next_mask, SF_PEEK_ITEMS);
+            } else if (sf_dir_has_children(e->path, ctx->include_hidden)) {
+                r->flags |= SF_RF_HAS_MORE;
+            }
+        }
+    }
+
+    if (show_unlisted) {
+        SfRow *r = sf_row_list_push(&ctx->rows);
+        char buf[64];
+        int bn = snprintf(buf, sizeof(buf), "%zu unlisted", count - limit);
+        r->name = fm_arena_strdup_n(&ctx->row_arena, buf, bn > 0 ? (size_t)bn : 0);
+        r->path = fm_arena_strdup(&ctx->row_arena, dir_path);
+        r->depth = (int16_t)depth;
+        r->branch_mask = mask;
+        r->flags = SF_RF_UNLISTED | SF_RF_LAST;
+    }
+
+    g_free(entries);
+    fm_arena_free(&tmp);
+}
+
+static void sf_worker_push_hit(SfWorkerArg *wa, const char *rel, size_t rel_len,
+                               size_t name_off, const char *path, size_t path_len,
+                               const char *link_target, size_t link_len,
+                               uint8_t flags, int score) {
+    if (wa->hits_len == wa->hits_cap) {
+        wa->hits_cap = wa->hits_cap ? wa->hits_cap * 2 : 64;
+        wa->hits = g_realloc(wa->hits, wa->hits_cap * sizeof(SfSearchHit));
+    }
+    SfSearchHit *h = &wa->hits[wa->hits_len++];
+    h->rel = fm_arena_strdup_n(&wa->arena, rel, rel_len);
+    h->path = fm_arena_strdup_n(&wa->arena, path, path_len);
+    h->link_target = link_target ? fm_arena_strdup_n(&wa->arena, link_target, link_len) : NULL;
+    h->name_off = (uint16_t)name_off;
+    h->rel_len = (uint16_t)rel_len;
+    h->path_len = (uint16_t)path_len;
+    h->flags = flags;
+    h->score = score;
+}
+
+static void sf_worker_push_local_dir(SfWorkerArg *wa, const char *full, size_t flen,
+                                     const char *rel, size_t rlen, int depth) {
+    if (wa->local_q_len == wa->local_q_cap) {
+        wa->local_q_cap = wa->local_q_cap ? wa->local_q_cap * 2 : 32;
+        wa->local_q = g_realloc(wa->local_q, wa->local_q_cap * sizeof(SfQueueItem));
+    }
+    SfQueueItem *qi = &wa->local_q[wa->local_q_len++];
+    qi->dir_path = fm_arena_strdup_n(&wa->arena, full, flen);
+    qi->rel_prefix = fm_arena_strdup_n(&wa->arena, rel, rlen);
+    qi->dir_len = (uint16_t)flen;
+    qi->rel_len = (uint16_t)rlen;
+    qi->depth = (int16_t)depth;
+}
+
+static void sf_pool_flush_local_q(SfSearchPool *pool, SfWorkerArg *wa) {
+    if (wa->local_q_len == 0) return;
+    pthread_mutex_lock(&pool->mu);
+    if (!pool->stop && pool->scanned < SF_MAX_SCAN_NODES &&
+        pool->hits_total < SF_MAX_SEARCH_HITS) {
+        if (pool->q_head == pool->q_tail) {
+            pool->q_head = 0;
+            pool->q_tail = 0;
+        }
+        size_t need = pool->q_tail + wa->local_q_len;
+        if (need > pool->q_cap) {
+            size_t ncap = pool->q_cap ? pool->q_cap * 2 : 256;
+            while (ncap < need) ncap *= 2;
+            pool->q = g_realloc(pool->q, ncap * sizeof(SfQueueItem));
+            pool->q_cap = ncap;
+        }
+        memcpy(pool->q + pool->q_tail, wa->local_q, wa->local_q_len * sizeof(SfQueueItem));
+        pool->q_tail += wa->local_q_len;
+        if (wa->local_q_len == 1) {
+            pthread_cond_signal(&pool->cv_work);
+        } else {
+            pthread_cond_broadcast(&pool->cv_work);
+        }
+    }
+    pthread_mutex_unlock(&pool->mu);
+    wa->local_q_len = 0;
+}
+
+static void *sf_search_worker(void *arg) {
+    SfWorkerArg *wa = (SfWorkerArg *)arg;
+    SfSearchPool *pool = wa->pool;
+    uint64_t my_gen = 0;
+
+    for (;;) {
+        pthread_mutex_lock(&pool->mu);
+        while (!pool->shutdown && pool->generation == my_gen) {
+            pthread_cond_wait(&pool->cv_work, &pool->mu);
+        }
+        if (pool->shutdown) {
+            pthread_mutex_unlock(&pool->mu);
+            return NULL;
+        }
+        my_gen = pool->generation;
+        bool inc_hidden = pool->include_hidden;
+        pthread_mutex_unlock(&pool->mu);
+
+        for (;;) {
+            SfQueueItem qi;
+            pthread_mutex_lock(&pool->mu);
+            while (!pool->stop && pool->q_head == pool->q_tail) {
+                if (pool->active_workers == 0) {
+                    pool->stop = true;
+                    pthread_cond_broadcast(&pool->cv_work);
+                    break;
+                }
+                pthread_cond_wait(&pool->cv_work, &pool->mu);
+            }
+            if (pool->stop) {
+                pool->workers_done++;
+                if (pool->workers_done == pool->nworkers) {
+                    pthread_cond_signal(&pool->cv_done);
+                }
+                pthread_mutex_unlock(&pool->mu);
+                break;
+            }
+            qi = pool->q[pool->q_head++];
+            if (pool->q_head == pool->q_tail) {
+                pool->q_head = 0;
+                pool->q_tail = 0;
+            }
+            pool->active_workers++;
+            pthread_mutex_unlock(&pool->mu);
+
+            DIR *dp = opendir(qi.dir_path);
+            if (dp) {
+                int local_scanned = 0;
+                int local_hits = 0;
+                bool has_prefix = (qi.rel_len > 0);
+                struct dirent *de;
+
+                while ((de = readdir(dp)) != NULL) {
+                    const char *dname = de->d_name;
+                    if (fm_is_dot_entry(dname)) continue;
+                    if (!inc_hidden && dname[0] == '.') continue;
+
+                    local_scanned++;
+                    if ((local_scanned & 63) == 0) {
+                        pthread_mutex_lock(&pool->mu);
+                        pool->scanned += local_scanned;
+                        pool->hits_total += local_hits;
+                        bool abort_now = (pool->stop || pool->scanned >= SF_MAX_SCAN_NODES ||
+                                          pool->hits_total >= SF_MAX_SEARCH_HITS);
+                        if (abort_now) {
+                            pool->stop = true;
+                            pthread_cond_broadcast(&pool->cv_work);
+                        }
+                        pthread_mutex_unlock(&pool->mu);
+                        local_scanned = 0;
+                        local_hits = 0;
+                        if (abort_now) break;
+                    }
+
+                    size_t nlen = strlen(dname);
+                    char full[PATH_MAX];
+                    size_t flen = 0;
+                    bool full_ready = false;
+
+                    bool is_dir = false;
+                    bool is_symlink = false;
+                    bool is_dir_target = false;
+                    bool type_known = false;
+
+#if defined(DT_DIR) && defined(DT_REG) && defined(DT_LNK)
+                    if (de->d_type == DT_DIR) {
+                        is_dir = true;
+                        is_dir_target = true;
+                        type_known = true;
+                    } else if (de->d_type == DT_REG) {
+                        type_known = true;
+                    } else if (de->d_type == DT_LNK) {
+                        is_symlink = true;
+                        type_known = true;
+                    }
+#endif
+                    if (!type_known) {
+                        flen = fm_join_path_n(full, sizeof(full), qi.dir_path, qi.dir_len, dname, nlen);
+                        full_ready = true;
+                        struct stat lst;
+                        if (lstat(full, &lst) != 0) continue;
+                        is_dir = S_ISDIR(lst.st_mode);
+                        is_symlink = S_ISLNK(lst.st_mode);
+                        is_dir_target = is_dir;
+                    }
+
+                    char rel_buf[PATH_MAX];
+                    const char *rel = dname;
+                    size_t rlen = nlen;
+                    size_t name_off = 0;
+                    if (has_prefix) {
+                        rlen = fm_join_path_n(rel_buf, sizeof(rel_buf), qi.rel_prefix, qi.rel_len, dname, nlen);
+                        rel = rel_buf;
+                        name_off = (rlen >= nlen) ? (rlen - nlen) : 0;
+                    }
+
+                    int sc = sf_fuzzy_score_entry_compiled(rel, rlen,
+                                                           has_prefix ? (rel + name_off) : dname,
+                                                           nlen, &pool->cq);
+                    bool need_subdir = (is_dir && !is_symlink && qi.depth < SF_MAX_DEPTH_SEARCH);
+
+                    if (sc > 0 || need_subdir) {
+                        if (!full_ready) {
+                            flen = fm_join_path_n(full, sizeof(full), qi.dir_path, qi.dir_len, dname, nlen);
+                        }
+                        if (sc > 0) {
+                            char target_buf[PATH_MAX];
+                            const char *link_target = NULL;
+                            size_t link_len = 0;
+                            if (is_symlink) {
+                                ssize_t r = readlink(full, target_buf, sizeof(target_buf) - 1);
+                                if (r > 0) {
+                                    target_buf[r] = '\0';
+                                    link_target = target_buf;
+                                    link_len = (size_t)r;
+                                }
+                                struct stat tst;
+                                if (stat(full, &tst) == 0 && S_ISDIR(tst.st_mode)) {
+                                    is_dir_target = true;
+                                }
+                            }
+                            uint8_t flags = 0;
+                            if (is_dir) flags |= SF_RF_DIR;
+                            if (is_dir_target) flags |= SF_RF_DIR_TARGET;
+                            if (is_symlink) flags |= SF_RF_SYMLINK;
+                            sf_worker_push_hit(wa, rel, rlen, name_off, full, flen,
+                                               link_target, link_len, flags, sc);
+                            local_hits++;
+                        }
+                        if (need_subdir) {
+                            sf_worker_push_local_dir(wa, full, flen, rel, rlen, qi.depth + 1);
+                            if (wa->local_q_len >= SF_LOCAL_Q_FLUSH) {
+                                sf_pool_flush_local_q(pool, wa);
+                            }
+                        }
+                    }
+                }
+                closedir(dp);
+
+                if (wa->local_q_len > 0) {
+                    sf_pool_flush_local_q(pool, wa);
+                }
+
+                if (local_scanned > 0 || local_hits > 0) {
+                    pthread_mutex_lock(&pool->mu);
+                    pool->scanned += local_scanned;
+                    pool->hits_total += local_hits;
+                    if (pool->scanned >= SF_MAX_SCAN_NODES || pool->hits_total >= SF_MAX_SEARCH_HITS) {
+                        pool->stop = true;
+                        pthread_cond_broadcast(&pool->cv_work);
+                    }
+                    pthread_mutex_unlock(&pool->mu);
+                }
+            }
+
+            pthread_mutex_lock(&pool->mu);
+            pool->active_workers--;
+            if (pool->q_head == pool->q_tail && pool->active_workers == 0) {
+                pool->stop = true;
+                pthread_cond_broadcast(&pool->cv_work);
+            }
+            pthread_mutex_unlock(&pool->mu);
+        }
+    }
+}
+
+static uint32_t sf_hash_parent_name(const SfSNode *parent, const char *name, size_t nlen) {
+    uint64_t h = (uint64_t)(uintptr_t)parent;
+    h ^= h >> 33;
+    h *= UINT64_C(0xff51afd7ed558ccd);
+    uint32_t fnv = (uint32_t)(h ^ (h >> 32));
+    for (size_t i = 0; i < nlen; i++) {
+        fnv ^= (unsigned char)name[i];
+        fnv *= 16777619u;
+    }
+    return fnv ? fnv : 1u;
+}
+
+static void sf_snodemap_reset(SfSNodeMap *m) {
+    if (m->cap > 0) {
+        memset(m->slots, 0, m->cap * sizeof(SfHashSlot));
+    }
+    m->len = 0;
+}
+
+static void sf_snodemap_grow(SfSNodeMap *m) {
+    size_t ncap = m->cap ? m->cap * 2 : 512;
+    SfHashSlot *nslots = g_malloc0(ncap * sizeof(SfHashSlot));
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].node) {
+            size_t idx = m->slots[i].hash & mask;
+            while (nslots[idx].node) idx = (idx + 1) & mask;
+            nslots[idx] = m->slots[i];
+        }
+    }
+    g_free(m->slots);
+    m->slots = nslots;
+    m->cap = ncap;
+}
+
+static SfSNode *sf_snodemap_find(const SfSNodeMap *m, const SfSNode *parent,
+                                 const char *name, size_t nlen, uint32_t hash) {
+    if (m->cap == 0) return NULL;
+    size_t mask = m->cap - 1;
+    size_t idx = hash & mask;
+    while (m->slots[idx].node) {
+        if (m->slots[idx].hash == hash && m->slots[idx].parent == parent) {
+            const SfSNode *n = m->slots[idx].node;
+            if (n->name_len == nlen && memcmp(n->name, name, nlen) == 0) {
+                return m->slots[idx].node;
+            }
+        }
+        idx = (idx + 1) & mask;
+    }
+    return NULL;
+}
+
+static void sf_snodemap_insert(SfSNodeMap *m, const SfSNode *parent, SfSNode *node, uint32_t hash) {
+    if ((m->len + 1) * 4 >= m->cap * 3) {
+        sf_snodemap_grow(m);
+    }
+    size_t mask = m->cap - 1;
+    size_t idx = hash & mask;
+    while (m->slots[idx].node) idx = (idx + 1) & mask;
+    m->slots[idx].parent = parent;
+    m->slots[idx].node = node;
+    m->slots[idx].hash = hash;
+    m->len++;
+}
+
+static SfSNode *sf_snode_new(FmArena *a, const char *name, uint32_t name_len,
+                             const char *path, const char *link_target, uint8_t flags) {
+    SfSNode *n = fm_arena_alloc(a, sizeof(SfSNode), _Alignof(SfSNode));
+    n->name = name;
+    n->path = path;
+    n->link_target = link_target;
+    n->first_child = NULL;
+    n->next_sibling = NULL;
+    n->sorted_children = NULL;
+    n->name_len = name_len;
+    n->child_len = 0;
+    n->self_score = 0;
+    n->best_score = 0;
+    n->flags = flags;
+    return n;
+}
+
+static int sf_cmp_snode(const void *a, const void *b) {
+    const SfSNode *na = *(const SfSNode *const *)a;
+    const SfSNode *nb = *(const SfSNode *const *)b;
+    if (na->best_score != nb->best_score)
+        return (nb->best_score > na->best_score) ? 1 : -1;
+    return sf_cmp_utf8_ci(na->name, nb->name);
+}
+
+static void sf_snode_sort_rec(FmArena *a, SfSNode *n) {
+    if (n->child_len == 0) {
+        if (n->self_score > n->best_score) n->best_score = n->self_score;
+        return;
+    }
+    SfSNode **arr = fm_arena_alloc(a, (size_t)n->child_len * sizeof(SfSNode *), _Alignof(SfSNode *));
+    uint32_t idx = 0;
+    for (SfSNode *c = n->first_child; c; c = c->next_sibling) {
+        sf_snode_sort_rec(a, c);
+        if (c->best_score > n->best_score) n->best_score = c->best_score;
+        arr[idx++] = c;
+    }
+    if (n->self_score > n->best_score) n->best_score = n->self_score;
+    if (n->child_len > 1) {
+        qsort(arr, n->child_len, sizeof(SfSNode *), sf_cmp_snode);
+    }
+    n->sorted_children = arr;
+}
+
+static void sf_insert_search_hit(FmArena *a, SfSNodeMap *map, SfSNode *tree_root,
+                                 const char *root_path, size_t root_len,
+                                 const SfSearchHit *h) {
+    SfSNode *cur = tree_root;
+    char acc_path[PATH_MAX];
+    size_t acc_len = root_len;
+    if (acc_len >= sizeof(acc_path)) acc_len = sizeof(acc_path) - 1;
+    memcpy(acc_path, root_path, acc_len);
+    acc_path[acc_len] = '\0';
+
+    const char *p = h->rel;
+    const char *end = h->rel + h->rel_len;
+    while (p < end) {
+        const char *slash = memchr(p, '/', (size_t)(end - p));
+        bool is_leaf = (slash == NULL);
+        size_t seg_len = is_leaf ? (size_t)(end - p) : (size_t)(slash - p);
+
+        if (acc_len == 1 && acc_path[0] == '/') {
+            size_t copy = seg_len < sizeof(acc_path) - 2 ? seg_len : sizeof(acc_path) - 2;
+            memcpy(acc_path + 1, p, copy);
+            acc_len = 1 + copy;
+            acc_path[acc_len] = '\0';
+        } else {
+            if (acc_len < sizeof(acc_path) - 1) acc_path[acc_len++] = '/';
+            size_t rem = sizeof(acc_path) - 1 - acc_len;
+            size_t copy = seg_len < rem ? seg_len : rem;
+            memcpy(acc_path + acc_len, p, copy);
+            acc_len += copy;
+            acc_path[acc_len] = '\0';
+        }
+
+        uint32_t hash = sf_hash_parent_name(cur, p, seg_len);
+        SfSNode *child = sf_snodemap_find(map, cur, p, seg_len, hash);
+        if (!child) {
+            if (is_leaf) {
+                child = sf_snode_new(a, h->rel + h->name_off, (uint32_t)seg_len,
+                                     h->path, h->link_target, h->flags);
+            } else {
+                const char *dname = fm_arena_strdup_n(a, p, seg_len);
+                const char *dpath = fm_arena_strdup_n(a, acc_path, acc_len);
+                child = sf_snode_new(a, dname, (uint32_t)seg_len,
+                                     dpath, NULL, SF_RF_DIR | SF_RF_DIR_TARGET);
+            }
+            child->next_sibling = cur->first_child;
+            cur->first_child = child;
+            cur->child_len++;
+            sf_snodemap_insert(map, cur, child, hash);
+        }
+
+        if (is_leaf) {
+            if (h->score > child->self_score) child->self_score = h->score;
+            if (h->score > child->best_score) child->best_score = h->score;
+            break;
+        }
+        cur = child;
+        p = slash + 1;
+    }
+}
+
+static void sf_flatten_snode(BrootSearchCtx *ctx, const SfSNode *node, int depth, uint64_t mask) {
+    for (uint32_t i = 0; i < node->child_len; i++) {
+        const SfSNode *c = node->sorted_children[i];
+        bool is_last = (i == node->child_len - 1);
+
+        SfRow *r = sf_row_list_push(&ctx->rows);
+        r->name = fm_arena_strdup_n(&ctx->row_arena, c->name, c->name_len);
+        r->path = fm_arena_strdup(&ctx->row_arena, c->path);
+        r->link_target = c->link_target ? fm_arena_strdup(&ctx->row_arena, c->link_target) : NULL;
+        r->depth = (int16_t)depth;
+        r->branch_mask = mask;
+        r->score = c->self_score;
+        r->flags = c->flags | (is_last ? SF_RF_LAST : 0);
+
+        if ((c->flags & SF_RF_DIR) && !(c->flags & SF_RF_SYMLINK)) {
+            if (c->child_len > 0) {
+                uint64_t next_mask = mask;
+                if (!is_last && depth < SF_MAX_DEPTH_BITS)
+                    next_mask |= (UINT64_C(1) << depth);
+                sf_flatten_snode(ctx, c, depth + 1, next_mask);
+            } else if (sf_dir_has_children(c->path, ctx->include_hidden)) {
+                r->flags |= SF_RF_HAS_MORE;
+            }
+        }
+    }
+}
+
+static int sf_detect_worker_count(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 2) return 2;
+    if (n > SF_MAX_WORKERS) return SF_MAX_WORKERS;
+    return (int)n;
+}
+
+static void sf_pool_init(SfSearchPool *pool) {
+    if (pool->initialized) return;
+    int nw = sf_detect_worker_count();
+    pool->nworkers = nw;
+    pool->threads = g_malloc((size_t)nw * sizeof(pthread_t));
+    pool->args = g_malloc0((size_t)nw * sizeof(SfWorkerArg));
+    pool->q_cap = 256;
+    pool->q = g_malloc(pool->q_cap * sizeof(SfQueueItem));
+    pthread_mutex_init(&pool->mu, NULL);
+    pthread_cond_init(&pool->cv_work, NULL);
+    pthread_cond_init(&pool->cv_done, NULL);
+    pool->shutdown = false;
+    pool->generation = 0;
+
+    int created = 0;
+    for (int i = 0; i < nw; i++) {
+        pool->args[i].pool = pool;
+        if (pthread_create(&pool->threads[i], NULL, sf_search_worker, &pool->args[i]) == 0) {
+            created++;
+        }
+    }
+    pool->nworkers = created;
+    pool->initialized = true;
+}
+
+static void sf_pool_destroy(SfSearchPool *pool) {
+    if (!pool->initialized) return;
+    pthread_mutex_lock(&pool->mu);
+    pool->shutdown = true;
+    pool->stop = true;
+    pthread_cond_broadcast(&pool->cv_work);
+    pthread_mutex_unlock(&pool->mu);
+
+    for (int i = 0; i < pool->nworkers; i++) {
+        pthread_join(pool->threads[i], NULL);
+    }
+    for (int i = 0; i < pool->nworkers; i++) {
+        g_free(pool->args[i].hits);
+        g_free(pool->args[i].local_q);
+        fm_arena_free(&pool->args[i].arena);
+    }
+    g_free(pool->args);
+    g_free(pool->threads);
+    g_free(pool->q);
+    g_free(pool->node_map.slots);
+    fm_arena_free(&pool->tree_arena);
+    pthread_cond_destroy(&pool->cv_done);
+    pthread_cond_destroy(&pool->cv_work);
+    pthread_mutex_destroy(&pool->mu);
+    memset(pool, 0, sizeof(*pool));
+}
+
+static void sf_build_search_mt(BrootSearchCtx *ctx, const char *qonly) {
+    SfSearchPool *pool = &ctx->pool;
+    if (!pool->initialized) sf_pool_init(pool);
+    if (pool->nworkers <= 0) return;
+
+    for (int i = 0; i < pool->nworkers; i++) {
+        pool->args[i].hits_len = 0;
+        pool->args[i].local_q_len = 0;
+        fm_arena_reset(&pool->args[i].arena);
+    }
+
+    size_t root_len = strlen(ctx->root);
+
+    pthread_mutex_lock(&pool->mu);
+    sf_compile_query(&pool->cq, qonly);
+    pool->include_hidden = ctx->include_hidden;
+    pool->q_head = 0;
+    pool->q_tail = 1;
+    pool->q[0].dir_path = ctx->root;
+    pool->q[0].rel_prefix = "";
+    pool->q[0].dir_len = (uint16_t)root_len;
+    pool->q[0].rel_len = 0;
+    pool->q[0].depth = 0;
+    pool->active_workers = 0;
+    pool->workers_done = 0;
+    pool->scanned = 0;
+    pool->hits_total = 0;
+    pool->stop = false;
+    pool->generation++;
+    pthread_cond_broadcast(&pool->cv_work);
+
+    while (pool->workers_done < pool->nworkers) {
+        pthread_cond_wait(&pool->cv_done, &pool->mu);
+    }
+    pthread_mutex_unlock(&pool->mu);
+
+    fm_arena_reset(&pool->tree_arena);
+    sf_snodemap_reset(&pool->node_map);
+    SfSNode *tree_root = sf_snode_new(&pool->tree_arena, ctx->root, (uint32_t)root_len,
+                                      ctx->root, NULL, SF_RF_DIR | SF_RF_DIR_TARGET);
+
+    for (int i = 0; i < pool->nworkers; i++) {
+        SfWorkerArg *wa = &pool->args[i];
+        for (size_t j = 0; j < wa->hits_len; j++) {
+            sf_insert_search_hit(&pool->tree_arena, &pool->node_map,
+                                 tree_root, ctx->root, root_len, &wa->hits[j]);
+        }
+    }
+
+    if (tree_root->child_len > 0) {
+        sf_snode_sort_rec(&pool->tree_arena, tree_root);
+        sf_flatten_snode(ctx, tree_root, 0, 0);
+    }
+}
+
+static void sf_gstring_append_escaped(GString *gs, const char *s, size_t len) {
+    char *esc = g_markup_escape_text(s, (gssize)len);
+    g_string_append(gs, esc);
+    g_free(esc);
+}
+
+static void sf_append_name_markup(GString *gs, const char *name,
+                                  const char *base_color, const char *query) {
+    if (!query || !*query) {
+        g_string_append_printf(gs, "<span foreground='%s'>", base_color);
+        sf_gstring_append_escaped(gs, name, strlen(name));
+        g_string_append(gs, "</span>");
+        return;
+    }
+
+    bool case_sens = sf_query_is_case_sensitive(query);
+    size_t match_bytes = 0;
+    const char *sub = sf_find_substr_smart(name, query, case_sens, &match_bytes);
+    if (sub) {
+        size_t pre = (size_t)(sub - name);
+        if (pre > 0) {
+            g_string_append_printf(gs, "<span foreground='%s'>", base_color);
+            sf_gstring_append_escaped(gs, name, pre);
+            g_string_append(gs, "</span>");
+        }
+        g_string_append(gs, "<span foreground='#e4bc6c' weight='bold'>");
+        sf_gstring_append_escaped(gs, sub, match_bytes);
+        g_string_append(gs, "</span>");
+        const char *rest = sub + match_bytes;
+        if (*rest) {
+            g_string_append_printf(gs, "<span foreground='%s'>", base_color);
+            sf_gstring_append_escaped(gs, rest, strlen(rest));
+            g_string_append(gs, "</span>");
+        }
+        return;
+    }
+
+    const char *q = query;
+    while (*q && sf_is_sep_char(*q)) q++;
+    for (const char *p = name; *p; ) {
+        size_t sp = 1, sq = 1;
+        uint32_t cp = sf_utf8_decode(p, &sp);
+        uint32_t cq = *q ? sf_utf8_decode(q, &sq) : 0;
+        if (*q && sf_cp_eq(cp, cq, case_sens)) {
+            g_string_append(gs, "<span foreground='#e4bc6c' weight='bold'>");
+            sf_gstring_append_escaped(gs, p, sp);
+            g_string_append(gs, "</span>");
+            q += sq;
+            while (*q && sf_is_sep_char(*q)) q++;
+        } else {
+            g_string_append_printf(gs, "<span foreground='%s'>", base_color);
+            sf_gstring_append_escaped(gs, p, sp);
+            g_string_append(gs, "</span>");
+        }
+        p += sp;
+    }
+}
+
+static void sf_rebuild_and_render(BrootSearchCtx *ctx) {
+    if (!ctx || ctx->closed || !ctx->store) return;
+
+    const char *raw_q = gtk_entry_get_text(GTK_ENTRY(ctx->entry));
+    if (!raw_q) raw_q = "";
+    while (*raw_q == ' ') raw_q++;
+
+    ctx->rows.len = 0;
+    fm_arena_reset(&ctx->row_arena);
+
+    SfRow *root = sf_row_list_push(&ctx->rows);
+    root->name = fm_arena_strdup(&ctx->row_arena, ctx->root);
+    root->path = fm_arena_strdup(&ctx->row_arena, ctx->root);
+    root->flags = SF_RF_DIR | SF_RF_DIR_TARGET | SF_RF_ROOT;
+    root->depth = -1;
+
+    bool has_query = (raw_q[0] != '\0');
+    if (!has_query) {
+        sf_build_browse_dir(ctx, ctx->root, 0, 0, 0);
+    } else {
+        sf_build_search_mt(ctx, raw_q);
+    }
+
+    gtk_label_set_text(GTK_LABEL(ctx->root_lbl), ctx->root);
+
+    gtk_list_store_clear(ctx->store);
+    GString *gs = g_string_sized_new(256);
+    int best_idx = 0;
+    int best_score = 0;
+
+    for (size_t i = 0; i < ctx->rows.len; i++) {
+        const SfRow *r = &ctx->rows.items[i];
+        if (has_query && i > 0 && r->score > best_score) {
+            best_score = r->score;
+            best_idx = (int)i;
+        }
+
+        g_string_truncate(gs, 0);
+        if (r->flags & SF_RF_ROOT) {
+            g_string_append(gs, "<span foreground='#d0917d' weight='bold'>");
+            sf_gstring_append_escaped(gs, r->name, strlen(r->name));
+            g_string_append(gs, "</span>");
+        } else {
+            g_string_append(gs, "<span foreground='#6c6864'>");
+            for (int d = 0; d < r->depth; d++) {
+                if (d < SF_MAX_DEPTH_BITS && (r->branch_mask & (UINT64_C(1) << d))) {
+                    g_string_append(gs, "│   ");
+                } else {
+                    g_string_append(gs, "    ");
+                }
+            }
+            g_string_append(gs, (r->flags & SF_RF_LAST) ? "└── " : "├── ");
+            g_string_append(gs, "</span>");
+
+            if (r->flags & SF_RF_UNLISTED) {
+                g_string_append(gs, "<span foreground='#7d7873'>");
+                sf_gstring_append_escaped(gs, r->name, strlen(r->name));
+                g_string_append(gs, "</span>");
+            } else if (r->flags & SF_RF_SYMLINK) {
+                sf_append_name_markup(gs, r->name, "#d17a9e",
+                                      (r->score > 0 ? raw_q : NULL));
+                if (r->link_target) {
+                    g_string_append(gs, "<span foreground='#d17a9e'> -&gt; </span>");
+                    g_string_append(gs, "<span foreground='#968a86'>");
+                    sf_gstring_append_escaped(gs, r->link_target, strlen(r->link_target));
+                    g_string_append(gs, "</span>");
+                }
+            } else if (r->flags & SF_RF_DIR) {
+                sf_append_name_markup(gs, r->name, "#d0917d",
+                                      (r->score > 0 ? raw_q : NULL));
+                if (r->flags & SF_RF_HAS_MORE) {
+                    g_string_append(gs, "<span foreground='#7d7873'> ..</span>");
+                }
+            } else {
+                sf_append_name_markup(gs, r->name, "#c8c4be",
+                                      (r->score > 0 ? raw_q : NULL));
+            }
+        }
+
+        GdkPixbuf *pix = NULL;
+        if (!(r->flags & SF_RF_UNLISTED)) {
+            pix = get_cached_icon_by_ext((r->flags & SF_RF_DIR_TARGET) != 0, r->name, 16);
+        }
+
+        GtkTreeIter iter;
+        gtk_list_store_append(ctx->store, &iter);
+        gtk_list_store_set(ctx->store, &iter,
+                           BR_COL_ICON, pix,
+                           BR_COL_MARKUP, gs->str,
+                           BR_COL_FULL_PATH, r->path,
+                           BR_COL_FLAGS, (guint)r->flags,
+                           -1);
+        if (pix) g_object_unref(pix);
+    }
+    g_string_free(gs, TRUE);
+
+    if (ctx->rows.len > 0) {
+        GtkTreePath *p = gtk_tree_path_new_from_indices(best_idx, -1);
+        GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
+        gtk_tree_selection_select_path(sel, p);
+        gtk_tree_view_set_cursor(GTK_TREE_VIEW(ctx->tree_view), p, NULL, FALSE);
+        gtk_tree_view_scroll_to_cell(GTK_TREE_VIEW(ctx->tree_view), p, NULL, FALSE, 0, 0);
+        gtk_tree_path_free(p);
+    }
+
+    char status_buf[160];
+    if (!has_query) {
+        size_t cnt = ctx->rows.len > 0 ? ctx->rows.len - 1 : 0;
+        snprintf(status_buf, sizeof(status_buf), "Browse mode — %zu items", cnt);
+    } else {
+        size_t hits = (size_t)ctx->pool.hits_total;
+        int scanned = ctx->pool.scanned;
+        snprintf(status_buf, sizeof(status_buf), "%zu matches (%d scanned%s)",
+                 hits, scanned, scanned >= SF_MAX_SCAN_NODES ? ", capped" : "");
+    }
+    gtk_label_set_text(GTK_LABEL(ctx->status_lbl), status_buf);
+}
+
+static void sf_hist_push(BrootSearchCtx *ctx, const char *path) {
+    if (ctx->hist_len > 0 && strcmp(ctx->hist[ctx->hist_len - 1], path) == 0)
+        return;
+    if (ctx->hist_len == ctx->hist_cap) {
+        ctx->hist_cap = ctx->hist_cap ? ctx->hist_cap * 2 : 16;
+        ctx->hist = g_realloc(ctx->hist, ctx->hist_cap * sizeof(char *));
+    }
+    ctx->hist[ctx->hist_len++] = g_strdup(path);
+}
+
+static void sf_chdir_to(BrootSearchCtx *ctx, const char *path, bool record_history) {
+    char resolved[PATH_MAX];
+    if (!realpath(path, resolved)) return;
+    struct stat st;
+    if (stat(resolved, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+
+    if (record_history && strcmp(ctx->root, resolved) != 0) {
+        sf_hist_push(ctx, ctx->root);
+    }
+    snprintf(ctx->root, sizeof(ctx->root), "%s", resolved);
+    gtk_entry_set_text(GTK_ENTRY(ctx->entry), "");
+    sf_rebuild_and_render(ctx);
+}
+
+static void sf_go_parent(BrootSearchCtx *ctx) {
+    if (strcmp(ctx->root, "/") == 0) return;
+    char parent[PATH_MAX];
+    snprintf(parent, sizeof(parent), "%s", ctx->root);
+    char *slash = strrchr(parent, '/');
+    if (!slash) return;
+    if (slash == parent) parent[1] = '\0';
+    else *slash = '\0';
+    sf_chdir_to(ctx, parent, false);
+}
+
+static bool sf_go_back(BrootSearchCtx *ctx) {
+    if (ctx->hist_len == 0) return false;
+    char *prev = ctx->hist[--ctx->hist_len];
+    sf_chdir_to(ctx, prev, false);
+    g_free(prev);
+    return true;
+}
+
+static gboolean on_broot_debounce(gpointer data) {
+    BrootSearchCtx *ctx = data;
+    ctx->debounce_id = 0;
+    if (!ctx->closed) {
+        sf_rebuild_and_render(ctx);
+    }
     return G_SOURCE_REMOVE;
 }
 
-typedef struct {
-    BrootSearchCtx *ctx;
-    BrootIndexStore *store;
-    GCancellable *cancel;
-    guint gen;
-    char *query;
-} BrootSearchTask;
-
-static gpointer broot_search_worker(gpointer data) {
-    BrootSearchTask *task = data;
-    BrootIndexStore *store = task->store;
-    const char *query = task->query;
-    gboolean has_query = (query && *query != '\0');
-    gboolean has_slash = (has_query && strchr(query, '/') != NULL);
-
-    pthread_mutex_lock(&store->lock);
-    guint len = store->items->len;
-    gboolean done = store->done;
-    BrootIndexItem **snap = len > 0 ? g_new(BrootIndexItem *, len) : NULL;
-    if (snap) {
-        memcpy(snap, store->items->pdata, sizeof(BrootIndexItem *) * len);
-    }
-    pthread_mutex_unlock(&store->lock);
-
-    BrootQuery bq;
-    if (has_query) {
-        has_query = broot_query_init(&bq, query);
-    }
-
-    GArray *matches = g_array_new(FALSE, FALSE, sizeof(BrootMatch));
-
-    for (guint i = 0; i < len; i++) {
-        if ((i & 511) == 0 && g_cancellable_is_cancelled(task->cancel)) {
-            break;
-        }
-        BrootIndexItem *it = snap[i];
-        if (!has_query) {
-            if (matches->len < 200) {
-                BrootMatch m;
-                m.item = it;
-                m.score = 0;
-                g_array_append_val(matches, m);
-            } else {
-                break;
-            }
-            continue;
-        }
-
-        int score = 0;
-        if (has_slash) {
-            score = broot_fuzzy_score_q(&bq, it->rel_path, NULL, 0, NULL);
-        } else {
-            int name_score = broot_fuzzy_score_q(&bq, it->name, NULL, 0, NULL);
-            if (name_score > 0) {
-                score = name_score + 100;
-            } else {
-                score = broot_fuzzy_score_q(&bq, it->rel_path, NULL, 0, NULL);
-            }
-        }
-
-        if (score > 0) {
-            BrootMatch m;
-            m.item = it;
-            m.score = score;
-            g_array_append_val(matches, m);
-        }
-    }
-
-    g_free(snap);
-
-    if (!g_cancellable_is_cancelled(task->cancel)) {
-        if (has_query && matches->len > 1) {
-            g_array_sort(matches, compare_broot_matches);
-        }
-
-        guint limit = matches->len < 200 ? matches->len : 200;
-        GPtrArray *rows = g_ptr_array_new_with_free_func(free_broot_ready_row);
-        for (guint i = 0; i < limit; i++) {
-            BrootMatch *m = &g_array_index(matches, BrootMatch, i);
-            BrootIndexItem *it = m->item;
-            BrootReadyRow *r = g_new0(BrootReadyRow, 1);
-            if (has_query) {
-                int pos[256];
-                int cnt = 0;
-                if (has_slash) {
-                    broot_fuzzy_score_q(&bq, it->rel_path, pos, 256, &cnt);
-                } else {
-                    int name_score = broot_fuzzy_score_q(&bq, it->name, pos, 256, &cnt);
-                    if (name_score > 0) {
-                        int noff = (int)it->name_off;
-                        for (int k = 0; k < cnt; k++) pos[k] += noff;
-                    } else {
-                        broot_fuzzy_score_q(&bq, it->rel_path, pos, 256, &cnt);
-                    }
-                }
-                r->markup = build_highlighted_markup(it->rel_path, pos, cnt);
-            } else {
-                r->markup = g_markup_escape_text(it->rel_path, -1);
-            }
-            r->size_str = format_size(it->size, it->is_dir);
-            r->full_path = g_strdup(it->full_path);
-            r->name = g_strdup(it->name);
-            r->is_dir = it->is_dir;
-            g_ptr_array_add(rows, r);
-        }
-
-        BrootSearchResult *res = g_new0(BrootSearchResult, 1);
-        res->ctx = broot_ctx_ref(task->ctx);
-        res->gen = task->gen;
-        res->rows = rows;
-        res->total_indexed = len;
-        res->total_matches = matches->len;
-        res->indexing_done = done;
-        g_idle_add(apply_broot_results_idle, res);
-    }
-
-    g_array_free(matches, TRUE);
-    broot_index_store_unref(store);
-    g_object_unref(task->cancel);
-    broot_ctx_unref(task->ctx);
-    g_free(task->query);
-    g_free(task);
-    return NULL;
-}
-
-static void broot_schedule_search(BrootSearchCtx *ctx) {
-    if (!ctx || ctx->closed) return;
-
-    pthread_mutex_lock(&ctx->lock);
-    if (ctx->search_cancel) {
-        g_cancellable_cancel(ctx->search_cancel);
-        g_object_unref(ctx->search_cancel);
-    }
-    ctx->search_cancel = g_cancellable_new();
-    ctx->search_gen++;
-    guint gen = ctx->search_gen;
-    GCancellable *cancel = g_object_ref(ctx->search_cancel);
-    BrootIndexStore *store = broot_index_store_ref(ctx->index_store);
-    pthread_mutex_unlock(&ctx->lock);
-
-    BrootSearchTask *task = g_new0(BrootSearchTask, 1);
-    task->ctx = broot_ctx_ref(ctx);
-    task->store = store;
-    task->cancel = cancel;
-    task->gen = gen;
-    task->query = g_strdup(gtk_entry_get_text(GTK_ENTRY(ctx->entry)));
-
-    GThread *t = g_thread_new("broot-search", broot_search_worker, task);
-    if (t) g_thread_unref(t);
-}
-
-static gboolean broot_timer_tick(gpointer data) {
+static void on_broot_entry_changed(GtkEditable *ed, gpointer data) {
+    (void)ed;
     BrootSearchCtx *ctx = data;
-    if (!ctx || ctx->closed) return G_SOURCE_REMOVE;
-
-    broot_schedule_search(ctx);
-
-    pthread_mutex_lock(&ctx->index_store->lock);
-    gboolean done = ctx->index_store->done;
-    pthread_mutex_unlock(&ctx->index_store->lock);
-
-    if (done) {
-        ctx->update_timer_id = 0;
-        return G_SOURCE_REMOVE;
+    if (ctx->debounce_id > 0) {
+        g_source_remove(ctx->debounce_id);
+        ctx->debounce_id = 0;
     }
-    return G_SOURCE_CONTINUE;
+    ctx->debounce_id = g_timeout_add(25, on_broot_debounce, ctx);
 }
 
-static void broot_activate_selected(BrootSearchCtx *ctx, gboolean reveal_in_folder) {
+static void on_broot_hidden_toggled(GtkToggleButton *btn, gpointer data) {
+    BrootSearchCtx *ctx = data;
+    ctx->include_hidden = gtk_toggle_button_get_active(btn);
+    sf_rebuild_and_render(ctx);
+}
+
+static void broot_activate_selected(BrootSearchCtx *ctx, gboolean reveal_only) {
     GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
     GtkTreeModel *model = NULL;
     GtkTreeIter iter;
     if (!gtk_tree_selection_get_selected(sel, &model, &iter)) return;
 
     char *full_path = NULL;
-    gboolean is_dir = FALSE;
-    gtk_tree_model_get(model, &iter, BR_COL_FULL_PATH, &full_path, BR_COL_IS_DIR, &is_dir, -1);
+    guint flags = 0;
+    gtk_tree_model_get(model, &iter,
+                       BR_COL_FULL_PATH, &full_path,
+                       BR_COL_FLAGS, &flags,
+                       -1);
+    if (!full_path) return;
 
-    if (full_path) {
-        char *target = g_strdup(full_path);
-        g_free(full_path);
+    if (reveal_only) {
+        gboolean is_dir = (flags & (SF_RF_DIR_TARGET | SF_RF_ROOT | SF_RF_UNLISTED)) != 0;
         gtk_dialog_response(GTK_DIALOG(ctx->dialog), GTK_RESPONSE_CLOSE);
-
-        if (reveal_in_folder) {
-            if (is_dir) {
-                navigate_to(target, TRUE);
-            } else {
-                char *parent = g_path_get_dirname(target);
-                navigate_and_select(parent, target);
-                g_free(parent);
-            }
+        if (is_dir) {
+            navigate_to(full_path, TRUE);
         } else {
-            open_file_or_binary(target);
+            char *parent = g_path_get_dirname(full_path);
+            navigate_and_select(parent, full_path);
+            g_free(parent);
         }
-        g_free(target);
+        g_free(full_path);
+        return;
     }
-}
 
-static gboolean broot_debounce_cb(gpointer data) {
-    BrootSearchCtx *ctx = data;
-    ctx->debounce_id = 0;
-    broot_schedule_search(ctx);
-    return G_SOURCE_REMOVE;
-}
-
-static void on_broot_entry_changed(GtkEditable *editable, gpointer data) {
-    (void)editable;
-    BrootSearchCtx *ctx = data;
-    if (ctx->debounce_id > 0) {
-        g_source_remove(ctx->debounce_id);
-        ctx->debounce_id = 0;
+    if (flags & SF_RF_ROOT) {
+        sf_go_parent(ctx);
+        g_free(full_path);
+        return;
     }
-    ctx->debounce_id = g_timeout_add(35, broot_debounce_cb, ctx);
-}
-
-static void broot_start_indexing(BrootSearchCtx *ctx) {
-    pthread_mutex_lock(&ctx->lock);
-    if (ctx->index_cancel) {
-        g_cancellable_cancel(ctx->index_cancel);
-        g_object_unref(ctx->index_cancel);
+    if (flags & (SF_RF_UNLISTED | SF_RF_DIR_TARGET)) {
+        sf_chdir_to(ctx, full_path, true);
+        g_free(full_path);
+        return;
     }
-    if (ctx->index_store) {
-        broot_index_store_unref(ctx->index_store);
-    }
-    ctx->index_cancel = g_cancellable_new();
-    ctx->index_store = broot_index_store_new();
 
-    BrootIndexerArgs *args = g_new0(BrootIndexerArgs, 1);
-    args->ctx = broot_ctx_ref(ctx);
-    args->store = broot_index_store_ref(ctx->index_store);
-    args->cancel = g_object_ref(ctx->index_cancel);
-    args->root_dir = g_strdup(ctx->root_dir);
-    args->include_hidden = ctx->include_hidden;
-    pthread_mutex_unlock(&ctx->lock);
-
-    GThread *t = g_thread_new("broot-indexer", broot_indexer_coordinator, args);
-    if (t) g_thread_unref(t);
-
-    if (ctx->update_timer_id == 0) {
-        ctx->update_timer_id = g_timeout_add(140, broot_timer_tick, ctx);
-    }
-}
-
-static void on_broot_hidden_toggled(GtkToggleButton *btn, gpointer data) {
-    BrootSearchCtx *ctx = data;
-    ctx->include_hidden = gtk_toggle_button_get_active(btn);
-    broot_start_indexing(ctx);
+    gtk_dialog_response(GTK_DIALOG(ctx->dialog), GTK_RESPONSE_CLOSE);
+    open_file_or_binary(full_path);
+    g_free(full_path);
 }
 
 static void on_broot_row_activated(GtkTreeView *tv, GtkTreePath *path, GtkTreeViewColumn *col, gpointer data) {
@@ -5638,9 +6776,40 @@ static gboolean on_broot_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data)
         return TRUE;
     }
 
+    const char *txt = gtk_entry_get_text(GTK_ENTRY(ctx->entry));
+    gboolean entry_empty = (!txt || txt[0] == '\0');
+
     guint arrow = translate_ctrl_hjkl_to_arrow(ev);
-    if (arrow == GDK_KEY_Left || arrow == GDK_KEY_Right) {
+    if (arrow == GDK_KEY_Left) {
+        if (entry_empty) {
+            if (!sf_go_back(ctx)) sf_go_parent(ctx);
+            return TRUE;
+        }
         dispatch_arrow_to_widget(ctx->entry, arrow);
+        return TRUE;
+    }
+    if (arrow == GDK_KEY_Right) {
+        if (entry_empty) {
+            GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
+            GtkTreeModel *model = NULL;
+            GtkTreeIter iter;
+            if (gtk_tree_selection_get_selected(sel, &model, &iter)) {
+                char *fp = NULL;
+                guint flags = 0;
+                gtk_tree_model_get(model, &iter, BR_COL_FULL_PATH, &fp, BR_COL_FLAGS, &flags, -1);
+                if (fp && (flags & (SF_RF_DIR_TARGET | SF_RF_UNLISTED)) && !(flags & SF_RF_ROOT)) {
+                    sf_chdir_to(ctx, fp, true);
+                }
+                g_free(fp);
+            }
+            return TRUE;
+        }
+        dispatch_arrow_to_widget(ctx->entry, arrow);
+        return TRUE;
+    }
+
+    if (ev->keyval == GDK_KEY_BackSpace && entry_empty) {
+        if (!sf_go_back(ctx)) sf_go_parent(ctx);
         return TRUE;
     }
 
@@ -5680,18 +6849,19 @@ static void open_broot_search_dialog(void) {
     }
 
     BrootSearchCtx *ctx = g_new0(BrootSearchCtx, 1);
-    ctx->ref_count = 1;
-    ctx->root_dir = search_root;
+    if (!realpath(search_root, ctx->root)) {
+        snprintf(ctx->root, sizeof(ctx->root), "%s", search_root);
+    }
+    g_free(search_root);
     ctx->include_hidden = app.show_hidden;
-    pthread_mutex_init(&ctx->lock, NULL);
 
-    char *title = g_strdup_printf("Fuzzy Search (Broot) — %s", is_in_trash() ? "Trash" : search_root);
+    char *title = g_strdup_printf("Search (sf) — %s", is_in_trash() ? "Trash" : ctx->root);
     ctx->dialog = gtk_dialog_new();
     gtk_window_set_transient_for(GTK_WINDOW(ctx->dialog), GTK_WINDOW(app.window));
     gtk_window_set_modal(GTK_WINDOW(ctx->dialog), TRUE);
     gtk_window_set_destroy_with_parent(GTK_WINDOW(ctx->dialog), TRUE);
     gtk_window_set_title(GTK_WINDOW(ctx->dialog), title);
-    gtk_window_set_default_size(GTK_WINDOW(ctx->dialog), 760, 520);
+    gtk_window_set_default_size(GTK_WINDOW(ctx->dialog), 780, 540);
     g_free(title);
 
     GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(ctx->dialog));
@@ -5700,7 +6870,7 @@ static void open_broot_search_dialog(void) {
 
     GtkWidget *top_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     ctx->entry = gtk_search_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(ctx->entry), "Fuzzy search files & folders (use / for path)...");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(ctx->entry), "Fuzzy tree search (use / for path)...");
     ctx->hidden_chk = gtk_check_button_new_with_label("Hidden");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx->hidden_chk), ctx->include_hidden);
 
@@ -5708,27 +6878,26 @@ static void open_broot_search_dialog(void) {
     gtk_box_pack_start(GTK_BOX(top_box), ctx->hidden_chk, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(content), top_box, FALSE, FALSE, 0);
 
-    ctx->store = gtk_list_store_new(BR_NUM_COLS, GDK_TYPE_PIXBUF, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_BOOLEAN);
+    ctx->root_lbl = gtk_label_new(ctx->root);
+    gtk_label_set_ellipsize(GTK_LABEL(ctx->root_lbl), PANGO_ELLIPSIZE_START);
+    gtk_label_set_xalign(GTK_LABEL(ctx->root_lbl), 0.0f);
+    gtk_box_pack_start(GTK_BOX(content), ctx->root_lbl, FALSE, FALSE, 0);
+
+    ctx->store = gtk_list_store_new(BR_NUM_COLS, GDK_TYPE_PIXBUF, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_UINT);
     ctx->tree_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(ctx->store));
     gtk_tree_view_set_enable_search(GTK_TREE_VIEW(ctx->tree_view), FALSE);
+    gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(ctx->tree_view), FALSE);
 
     GtkCellRenderer *r_icon = gtk_cell_renderer_pixbuf_new();
     GtkCellRenderer *r_text = gtk_cell_renderer_text_new();
-    g_object_set(r_text, "ellipsize", PANGO_ELLIPSIZE_START, NULL);
-    GtkTreeViewColumn *col_path = gtk_tree_view_column_new();
-    gtk_tree_view_column_set_title(col_path, "Path");
-    gtk_tree_view_column_set_expand(col_path, TRUE);
-    gtk_tree_view_column_pack_start(col_path, r_icon, FALSE);
-    gtk_tree_view_column_pack_start(col_path, r_text, TRUE);
-    gtk_tree_view_column_add_attribute(col_path, r_icon, "pixbuf", BR_COL_ICON);
-    gtk_tree_view_column_add_attribute(col_path, r_text, "markup", BR_COL_MARKUP);
-    gtk_tree_view_append_column(GTK_TREE_VIEW(ctx->tree_view), col_path);
-
-    GtkCellRenderer *r_size = gtk_cell_renderer_text_new();
-    gtk_cell_renderer_set_alignment(r_size, 1.0, 0.5);
-    GtkTreeViewColumn *col_size = gtk_tree_view_column_new_with_attributes("Size", r_size, "text", BR_COL_SIZE, NULL);
-    gtk_tree_view_column_set_min_width(col_size, 85);
-    gtk_tree_view_append_column(GTK_TREE_VIEW(ctx->tree_view), col_size);
+    g_object_set(r_text, "ellipsize", PANGO_ELLIPSIZE_END, "font", "Monospace 10", NULL);
+    GtkTreeViewColumn *col_tree = gtk_tree_view_column_new();
+    gtk_tree_view_column_set_expand(col_tree, TRUE);
+    gtk_tree_view_column_pack_start(col_tree, r_icon, FALSE);
+    gtk_tree_view_column_pack_start(col_tree, r_text, TRUE);
+    gtk_tree_view_column_add_attribute(col_tree, r_icon, "pixbuf", BR_COL_ICON);
+    gtk_tree_view_column_add_attribute(col_tree, r_text, "markup", BR_COL_MARKUP);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(ctx->tree_view), col_tree);
 
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
@@ -5738,9 +6907,9 @@ static void open_broot_search_dialog(void) {
     gtk_box_pack_start(GTK_BOX(content), scroll, TRUE, TRUE, 0);
 
     GtkWidget *bot_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    ctx->status_lbl = gtk_label_new("Indexing...");
+    ctx->status_lbl = gtk_label_new("Browse mode");
     gtk_widget_set_halign(ctx->status_lbl, GTK_ALIGN_START);
-    GtkWidget *hint_lbl = gtk_label_new("Enter: Open  |  Ctrl+Enter: Reveal in folder  |  Esc: Close");
+    GtkWidget *hint_lbl = gtk_label_new("Enter: Enter/Open  |  Ctrl+Enter: Reveal in FM  |  Esc: Close");
     gtk_widget_set_halign(hint_lbl, GTK_ALIGN_END);
     gtk_box_pack_start(GTK_BOX(bot_box), ctx->status_lbl, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(bot_box), hint_lbl, FALSE, FALSE, 0);
@@ -5751,7 +6920,7 @@ static void open_broot_search_dialog(void) {
     g_signal_connect(ctx->tree_view, "row-activated", G_CALLBACK(on_broot_row_activated), ctx);
     g_signal_connect(ctx->dialog, "key-press-event", G_CALLBACK(on_broot_key_press), ctx);
 
-    broot_start_indexing(ctx);
+    sf_rebuild_and_render(ctx);
 
     gtk_widget_show_all(ctx->dialog);
     gtk_widget_grab_focus(ctx->entry);
@@ -5762,17 +6931,13 @@ static void open_broot_search_dialog(void) {
         g_source_remove(ctx->debounce_id);
         ctx->debounce_id = 0;
     }
-    if (ctx->update_timer_id > 0) {
-        g_source_remove(ctx->update_timer_id);
-        ctx->update_timer_id = 0;
-    }
-    pthread_mutex_lock(&ctx->lock);
-    if (ctx->index_cancel) g_cancellable_cancel(ctx->index_cancel);
-    if (ctx->search_cancel) g_cancellable_cancel(ctx->search_cancel);
-    pthread_mutex_unlock(&ctx->lock);
-
+    sf_pool_destroy(&ctx->pool);
+    for (size_t i = 0; i < ctx->hist_len; i++) g_free(ctx->hist[i]);
+    g_free(ctx->hist);
+    g_free(ctx->rows.items);
+    fm_arena_free(&ctx->row_arena);
     gtk_widget_destroy(ctx->dialog);
-    broot_ctx_unref(ctx);
+    g_free(ctx);
 }
 
 enum {
@@ -6342,15 +7507,87 @@ static void open_ripgrep_search_dialog(void) {
     rg_ctx_unref(ctx);
 }
 
-typedef struct DuaNode {
-    char *name;
-    char *full_path;
-    gboolean is_dir;
-    guint64 size;
-    guint64 item_count;
-    struct DuaNode *parent;
-    GPtrArray *children;
-} DuaNode;
+
+/* ==========================================================================
+ * Disk Usage Analyzer (dua) — da-style multi-threaded BFS + cache engine
+ * ========================================================================== */
+
+#define DA_MAX_WORKERS   8
+#define DA_WORKER_STACK  (256u * 1024u)
+#define DA_CACHE_IO_BUF  (64u * 1024u)
+
+typedef struct DaNode {
+    uint64_t       size;
+    uint64_t       items;
+    int64_t        mtime_sec;
+    const char    *name;
+    struct DaNode *parent;
+    struct DaNode *first_child;
+    struct DaNode *next_sibling;
+} DaNode;
+
+typedef struct {
+    dev_t dev;
+    ino_t ino;
+} DaInoKey;
+
+typedef struct {
+    DaInoKey *keys;
+    size_t    cap;
+    size_t    len;
+} DaInoSet;
+
+typedef struct {
+    dev_t    dev;
+    ino_t    ino;
+    uint64_t sz;
+} DaPendingHardlink;
+
+struct DaScanCtx;
+
+typedef struct {
+    struct DaScanCtx  *ctx;
+    FmArena           *arena;
+    DaNode           **local_dirs;
+    size_t             local_dirs_cap;
+    DaPendingHardlink *local_hl;
+    size_t             local_hl_cap;
+} DaScanWorkerArg;
+
+typedef struct DaScanCtx {
+    DaNode          **q;
+    size_t            head;
+    size_t            tail;
+    size_t            cap;
+    int               active;
+    bool              done;
+    bool              abort;
+    uint64_t          version;
+    uint64_t          scanned_entries;
+    dev_t             root_dev;
+    DaInoSet          seen_inodes;
+    pthread_mutex_t   mu;
+    pthread_cond_t    cv;
+    pthread_t        *threads;
+    DaScanWorkerArg  *args;
+    int               nthreads;
+} DaScanCtx;
+
+typedef struct {
+    const char   *name;
+    const DaNode *node;
+    uint64_t      size;
+    uint64_t      items;
+    bool          is_dir;
+} DaViewItem;
+
+typedef struct {
+    uint64_t size;
+    uint64_t items;
+    int64_t  mtime_sec;
+    uint32_t name_len;
+    uint32_t nchild;
+} DaCacheNodeHdr;
 
 enum {
     DUA_COL_ICON,
@@ -6359,167 +7596,702 @@ enum {
     DUA_COL_PCT,
     DUA_COL_PCT_STR,
     DUA_COL_ITEMS,
+    DUA_COL_FULL_PATH,
+    DUA_COL_IS_DIR,
     DUA_COL_NODE_PTR,
+    DUA_COL_SIZE_VAL,
     DUA_NUM_COLS
 };
 
 typedef struct {
-    GtkWidget *dialog;
-    GtkWidget *path_lbl;
-    GtkWidget *up_btn;
-    GtkWidget *tree_view;
+    GtkWidget    *dialog;
+    GtkWidget    *path_lbl;
+    GtkWidget    *up_btn;
+    GtkWidget    *tree_view;
     GtkListStore *store;
-    GtkWidget *status_lbl;
+    GtkWidget    *status_lbl;
 
-    DuaNode *root_node;
-    DuaNode *current_node;
-    GCancellable *cancellable;
-    GThread *worker;
-    pthread_mutex_t lock;
-    gboolean scan_done;
-    gboolean closed;
-    guint64 scanned_entries;
-    guint timer_id;
+    char          root_path[PATH_MAX];
+    FmArena       arena;
+    FmArena       worker_arenas[DA_MAX_WORKERS];
+    FmArena       file_arena;
+    DaNode       *root_node;
+    DaNode       *cur_node;
+    DaScanCtx    *scan;
+    uint64_t      last_scan_ver;
+    DaViewItem   *view;
+    size_t        view_len;
+    size_t        view_cap;
+    DaViewItem   *cur_files;
+    size_t        cur_files_len;
+    size_t        cur_files_cap;
+    const DaNode *cur_files_owner;
+    uint64_t      cur_size;
+    uint64_t      cur_items;
+    bool          need_cache_save;
+    bool          from_cache;
+    gboolean      closed;
+    guint         timer_id;
 } DuaCtx;
 
-static void free_dua_node(gpointer data) {
-    DuaNode *n = data;
-    if (!n) return;
-    if (n->children) g_ptr_array_free(n->children, TRUE);
-    g_free(n->name);
-    g_free(n->full_path);
-    g_free(n);
+static size_t da_build_node_path(const DaNode *n, char *out, size_t out_sz) {
+    if (out_sz == 0) return 0;
+    const DaNode *stack[256];
+    int depth = 0;
+    const DaNode *cur = n;
+    while (cur && depth < 256) {
+        stack[depth++] = cur;
+        cur = cur->parent;
+    }
+    if (depth == 0) {
+        out[0] = '\0';
+        return 0;
+    }
+    const char *base = stack[depth - 1]->name;
+    size_t pos = strlen(base);
+    if (pos >= out_sz) pos = out_sz - 1;
+    memcpy(out, base, pos);
+    for (int i = depth - 2; i >= 0; i--) {
+        const char *seg = stack[i]->name;
+        size_t slen = strlen(seg);
+        if (!(pos == 1 && out[0] == '/')) {
+            if (pos < out_sz - 1) out[pos++] = '/';
+        }
+        size_t rem = out_sz - 1 - pos;
+        size_t copy = slen < rem ? slen : rem;
+        memcpy(out + pos, seg, copy);
+        pos += copy;
+    }
+    out[pos] = '\0';
+    return pos;
 }
 
-static int compare_dua_nodes_desc(gconstpointer a, gconstpointer b) {
-    const DuaNode *na = *(const DuaNode **)a;
-    const DuaNode *nb = *(const DuaNode **)b;
-    if (na->size != nb->size) return (nb->size > na->size) ? 1 : -1;
-    if (na->is_dir != nb->is_dir) return na->is_dir ? -1 : 1;
-    return g_utf8_collate(na->name, nb->name);
+static inline uint64_t da_hash_ino(dev_t d, ino_t i) {
+    uint64_t h = ((uint64_t)d * 11400714819323198485ULL) ^ ((uint64_t)i * 14029467366897019727ULL);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h;
 }
 
-static void dua_scan_recursive(DuaCtx *ctx, DuaNode *dir_node) {
-    if (g_cancellable_is_cancelled(ctx->cancellable)) return;
+static void da_inoset_grow(DaInoSet *s) {
+    size_t new_cap = s->cap ? s->cap * 2 : 1024;
+    DaInoKey *nk = g_malloc0(new_cap * sizeof(DaInoKey));
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < s->cap; i++) {
+        if (s->keys[i].ino != 0 || s->keys[i].dev != 0) {
+            size_t idx = (size_t)(da_hash_ino(s->keys[i].dev, s->keys[i].ino) & mask);
+            while (nk[idx].ino != 0 || nk[idx].dev != 0) idx = (idx + 1) & mask;
+            nk[idx] = s->keys[i];
+        }
+    }
+    g_free(s->keys);
+    s->keys = nk;
+    s->cap = new_cap;
+}
 
-    DIR *dir = opendir(dir_node->full_path);
-    if (!dir) return;
-    int dfd = dirfd(dir);
+static bool da_inoset_insert(DaInoSet *s, dev_t d, ino_t ino) {
+    if (d == 0 && ino == 0) return true;
+    if ((s->len + 1) * 2 >= s->cap) da_inoset_grow(s);
+    size_t mask = s->cap - 1;
+    size_t idx = (size_t)(da_hash_ino(d, ino) & mask);
+    while (s->keys[idx].ino != 0 || s->keys[idx].dev != 0) {
+        if (s->keys[idx].dev == d && s->keys[idx].ino == ino) return false;
+        idx = (idx + 1) & mask;
+    }
+    s->keys[idx].dev = d;
+    s->keys[idx].ino = ino;
+    s->len++;
+    return true;
+}
 
-    GPtrArray *local_children = g_ptr_array_new();
-    GPtrArray *subdirs = g_ptr_array_new();
-    guint64 local_size = 0;
-    guint64 local_count = 0;
+static void da_inoset_free(DaInoSet *s) {
+    g_free(s->keys);
+    s->keys = NULL;
+    s->cap = 0;
+    s->len = 0;
+}
 
-    struct dirent *ent;
-    while ((ent = readdir(dir)) != NULL) {
-        if (g_cancellable_is_cancelled(ctx->cancellable)) break;
-        const char *name = ent->d_name;
-        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+static inline bool da_is_virtual_fs_path(const char *path, size_t len) {
+    if (path[0] != '/' || len > 5 || len < 4) return false;
+    if (len == 5) return memcmp(path, "/proc", 5) == 0;
+    return memcmp(path, "/sys", 4) == 0 ||
+           memcmp(path, "/dev", 4) == 0 ||
+           memcmp(path, "/run", 4) == 0;
+}
 
-        struct stat st;
-        if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-            DuaNode *child = g_new0(DuaNode, 1);
-            child->name = g_strdup(name);
-            child->full_path = g_build_filename(dir_node->full_path, name, NULL);
-            child->is_dir = S_ISDIR(st.st_mode);
-            child->parent = dir_node;
-            if (child->is_dir) {
-                child->children = g_ptr_array_new_with_free_func(free_dua_node);
-                if (!S_ISLNK(st.st_mode)) {
-                    g_ptr_array_add(subdirs, child);
-                }
-            } else if (S_ISREG(st.st_mode)) {
-                child->size = (guint64)st.st_size;
-                local_size += child->size;
+static void da_propagate_locked(DaNode *dir, uint64_t add_bytes, uint64_t add_items) {
+    for (DaNode *p = dir; p; p = p->parent) {
+        p->size += add_bytes;
+        p->items += add_items;
+    }
+}
+
+static void *da_scan_worker(void *arg) {
+    DaScanWorkerArg *wa = (DaScanWorkerArg *)arg;
+    DaScanCtx *ctx = wa->ctx;
+    FmArena *wa_arena = wa->arena;
+
+    for (;;) {
+        pthread_mutex_lock(&ctx->mu);
+        while (!ctx->done && !ctx->abort && ctx->head == ctx->tail) {
+            if (ctx->active == 0) {
+                ctx->done = true;
+                pthread_cond_broadcast(&ctx->cv);
+                pthread_mutex_unlock(&ctx->mu);
+                return NULL;
             }
-            g_ptr_array_add(local_children, child);
-            local_count++;
+            pthread_cond_wait(&ctx->cv, &ctx->mu);
         }
-    }
-    closedir(dir);
+        if (ctx->done || ctx->abort) {
+            pthread_mutex_unlock(&ctx->mu);
+            return NULL;
+        }
+        DaNode *dir = ctx->q[ctx->head++];
+        if (ctx->head == ctx->tail) {
+            ctx->head = 0;
+            ctx->tail = 0;
+        }
+        ctx->active++;
+        char dir_path[PATH_MAX];
+        size_t dir_len = da_build_node_path(dir, dir_path, sizeof(dir_path));
+        pthread_mutex_unlock(&ctx->mu);
 
-    if (local_count > 0) {
-        pthread_mutex_lock(&ctx->lock);
-        for (guint i = 0; i < local_children->len; i++) {
-            g_ptr_array_add(dir_node->children, g_ptr_array_index(local_children, i));
+        if (da_is_virtual_fs_path(dir_path, dir_len)) {
+            pthread_mutex_lock(&ctx->mu);
+            ctx->active--;
+            if (ctx->head == ctx->tail && ctx->active == 0) {
+                ctx->done = true;
+                pthread_cond_broadcast(&ctx->cv);
+            }
+            pthread_mutex_unlock(&ctx->mu);
+            continue;
         }
-        ctx->scanned_entries += local_count;
-        for (DuaNode *p = dir_node; p != NULL; p = p->parent) {
-            p->item_count += local_count;
-            p->size += local_size;
-        }
-        pthread_mutex_unlock(&ctx->lock);
-    }
-    g_ptr_array_free(local_children, TRUE);
 
-    for (guint i = 0; i < subdirs->len; i++) {
-        if (g_cancellable_is_cancelled(ctx->cancellable)) break;
-        dua_scan_recursive(ctx, g_ptr_array_index(subdirs, i));
+        DIR *dp = opendir(dir_path);
+        if (dp) {
+            int dfd = dirfd(dp);
+            uint64_t add_bytes = 0;
+            uint64_t add_items = 0;
+            size_t local_dir_len = 0;
+            size_t local_hl_len = 0;
+            struct dirent *de;
+
+            while ((de = readdir(dp)) != NULL) {
+                const char *dname = de->d_name;
+                if (fm_is_dot_entry(dname)) continue;
+
+                struct stat st;
+                if (fstatat(dfd, dname, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+
+                if (S_ISDIR(st.st_mode)) {
+                    size_t nlen = strlen(dname);
+                    DaNode *child = fm_arena_alloc(wa_arena, sizeof(DaNode), _Alignof(DaNode));
+                    child->size = 0;
+                    child->items = 0;
+                    child->mtime_sec = (int64_t)st.st_mtime;
+                    child->name = fm_arena_strdup_n(wa_arena, dname, nlen);
+                    child->parent = dir;
+                    child->first_child = NULL;
+                    child->next_sibling = NULL;
+
+                    if (local_dir_len == wa->local_dirs_cap) {
+                        wa->local_dirs_cap = wa->local_dirs_cap ? wa->local_dirs_cap * 2 : 32;
+                        wa->local_dirs = g_realloc(wa->local_dirs, wa->local_dirs_cap * sizeof(DaNode *));
+                    }
+                    wa->local_dirs[local_dir_len++] = child;
+                    add_items++;
+                } else {
+                    uint64_t sz = (uint64_t)st.st_blocks * 512u;
+                    if (sz == 0 && st.st_size > 0 && S_ISLNK(st.st_mode))
+                        sz = (uint64_t)st.st_size;
+                    if (st.st_nlink > 1) {
+                        if (local_hl_len == wa->local_hl_cap) {
+                            wa->local_hl_cap = wa->local_hl_cap ? wa->local_hl_cap * 2 : 32;
+                            wa->local_hl = g_realloc(wa->local_hl, wa->local_hl_cap * sizeof(DaPendingHardlink));
+                        }
+                        wa->local_hl[local_hl_len].dev = st.st_dev;
+                        wa->local_hl[local_hl_len].ino = st.st_ino;
+                        wa->local_hl[local_hl_len].sz = sz;
+                        local_hl_len++;
+                    } else {
+                        add_bytes += sz;
+                        add_items++;
+                    }
+                }
+            }
+            closedir(dp);
+
+            if (local_dir_len > 0 || local_hl_len > 0 || add_bytes > 0 || add_items > 0) {
+                pthread_mutex_lock(&ctx->mu);
+                if (!ctx->abort) {
+                    for (size_t i = 0; i < local_hl_len; i++) {
+                        if (da_inoset_insert(&ctx->seen_inodes, wa->local_hl[i].dev, wa->local_hl[i].ino)) {
+                            add_bytes += wa->local_hl[i].sz;
+                            add_items++;
+                        }
+                    }
+                    if (local_dir_len > 0) {
+                        for (size_t i = 0; i < local_dir_len; i++) {
+                            DaNode *child = wa->local_dirs[i];
+                            child->next_sibling = dir->first_child;
+                            dir->first_child = child;
+                        }
+                        if (ctx->head == ctx->tail) {
+                            ctx->head = 0;
+                            ctx->tail = 0;
+                        }
+                        size_t need = ctx->tail + local_dir_len;
+                        if (need > ctx->cap) {
+                            size_t ncap = ctx->cap ? ctx->cap * 2 : 128;
+                            while (ncap < need) ncap *= 2;
+                            ctx->q = g_realloc(ctx->q, ncap * sizeof(DaNode *));
+                            ctx->cap = ncap;
+                        }
+                        memcpy(ctx->q + ctx->tail, wa->local_dirs, local_dir_len * sizeof(DaNode *));
+                        ctx->tail += local_dir_len;
+                        if (local_dir_len == 1) {
+                            pthread_cond_signal(&ctx->cv);
+                        } else {
+                            pthread_cond_broadcast(&ctx->cv);
+                        }
+                    }
+                    if (add_bytes > 0 || add_items > 0) {
+                        da_propagate_locked(dir, add_bytes, add_items);
+                        ctx->scanned_entries += add_items;
+                    }
+                    ctx->version++;
+                }
+                pthread_mutex_unlock(&ctx->mu);
+            }
+        }
+
+        pthread_mutex_lock(&ctx->mu);
+        ctx->active--;
+        if (ctx->head == ctx->tail && ctx->active == 0) {
+            ctx->done = true;
+            pthread_cond_broadcast(&ctx->cv);
+        }
+        pthread_mutex_unlock(&ctx->mu);
     }
-    g_ptr_array_free(subdirs, TRUE);
 }
 
-static gpointer dua_scanner_worker(gpointer data) {
-    DuaCtx *ctx = data;
-    dua_scan_recursive(ctx, ctx->root_node);
-    pthread_mutex_lock(&ctx->lock);
-    ctx->scan_done = TRUE;
-    pthread_mutex_unlock(&ctx->lock);
-    return NULL;
+static int da_detect_workers(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 2) return 2;
+    if (n > DA_MAX_WORKERS) return DA_MAX_WORKERS;
+    return (int)n;
 }
 
-static void dua_refresh_view(DuaCtx *ctx) {
-    if (!ctx || ctx->closed || !ctx->current_node || !ctx->store) return;
+static void da_stop_scan(DuaCtx *ctx) {
+    if (!ctx->scan) return;
+    DaScanCtx *sc = ctx->scan;
+    pthread_mutex_lock(&sc->mu);
+    sc->abort = true;
+    pthread_cond_broadcast(&sc->cv);
+    pthread_mutex_unlock(&sc->mu);
 
-    pthread_mutex_lock(&ctx->lock);
-    DuaNode *cur = ctx->current_node;
-    guint64 cur_size = cur->size;
-    guint64 cur_items = cur->item_count;
-    gboolean done = ctx->scan_done;
-    guint64 total_scanned = ctx->scanned_entries;
+    for (int i = 0; i < sc->nthreads; i++) {
+        if (sc->threads[i]) pthread_join(sc->threads[i], NULL);
+        g_free(sc->args[i].local_dirs);
+        g_free(sc->args[i].local_hl);
+    }
+    g_free(sc->args);
+    g_free(sc->threads);
+    g_free(sc->q);
+    da_inoset_free(&sc->seen_inodes);
+    pthread_cond_destroy(&sc->cv);
+    pthread_mutex_destroy(&sc->mu);
+    g_free(sc);
+    ctx->scan = NULL;
+}
 
-    GPtrArray *sorted = g_ptr_array_new();
-    if (cur->children) {
-        for (guint i = 0; i < cur->children->len; i++) {
-            g_ptr_array_add(sorted, g_ptr_array_index(cur->children, i));
+static bool da_scan_is_done(DuaCtx *ctx, uint64_t *out_ver, uint64_t *out_entries) {
+    if (!ctx->scan) {
+        if (out_ver) *out_ver = ctx->last_scan_ver;
+        if (out_entries) *out_entries = ctx->root_node ? ctx->root_node->items : 0;
+        return true;
+    }
+    pthread_mutex_lock(&ctx->scan->mu);
+    bool d = ctx->scan->done;
+    if (out_ver) *out_ver = ctx->scan->version;
+    if (out_entries) *out_entries = ctx->scan->scanned_entries;
+    pthread_mutex_unlock(&ctx->scan->mu);
+    return d;
+}
+
+static void da_reset_all_arenas(DuaCtx *ctx) {
+    fm_arena_reset(&ctx->arena);
+    for (int i = 0; i < DA_MAX_WORKERS; i++) {
+        fm_arena_reset(&ctx->worker_arenas[i]);
+    }
+}
+
+static void da_free_all_arenas(DuaCtx *ctx) {
+    fm_arena_free(&ctx->arena);
+    for (int i = 0; i < DA_MAX_WORKERS; i++) {
+        fm_arena_free(&ctx->worker_arenas[i]);
+    }
+}
+
+static void da_start_scan(DuaCtx *ctx) {
+    da_stop_scan(ctx);
+    ctx->root_node = NULL;
+    ctx->cur_node = NULL;
+    ctx->cur_files_owner = NULL;
+    ctx->last_scan_ver = 0;
+    ctx->from_cache = false;
+    da_reset_all_arenas(ctx);
+
+    struct stat rst;
+    if (stat(ctx->root_path, &rst) != 0) return;
+
+    DaNode *root = fm_arena_alloc(&ctx->arena, sizeof(DaNode), _Alignof(DaNode));
+    root->size = 0;
+    root->items = 0;
+    root->mtime_sec = (int64_t)rst.st_mtime;
+    root->name = fm_arena_strdup(&ctx->arena, ctx->root_path);
+    root->parent = NULL;
+    root->first_child = NULL;
+    root->next_sibling = NULL;
+
+    DaScanCtx *sc = g_malloc0(sizeof(DaScanCtx));
+    sc->root_dev = rst.st_dev;
+    pthread_mutex_init(&sc->mu, NULL);
+    pthread_cond_init(&sc->cv, NULL);
+    sc->cap = 128;
+    sc->q = g_malloc(sc->cap * sizeof(DaNode *));
+    sc->q[sc->tail++] = root;
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, DA_WORKER_STACK);
+
+    int nw = da_detect_workers();
+    sc->threads = g_malloc((size_t)nw * sizeof(pthread_t));
+    sc->args = g_malloc0((size_t)nw * sizeof(DaScanWorkerArg));
+    sc->nthreads = nw;
+    for (int i = 0; i < nw; i++) {
+        sc->args[i].ctx = sc;
+        sc->args[i].arena = &ctx->worker_arenas[i];
+        if (pthread_create(&sc->threads[i], &attr, da_scan_worker, &sc->args[i]) != 0) {
+            da_scan_worker(&sc->args[i]);
+            sc->threads[i] = (pthread_t)0;
         }
     }
-    g_ptr_array_sort(sorted, compare_dua_nodes_desc);
+    pthread_attr_destroy(&attr);
 
-    guint n = sorted->len;
-    DuaNode **items = g_new(DuaNode *, n);
-    guint64 *sizes = g_new(guint64, n);
-    guint64 *counts = g_new(guint64, n);
-    for (guint i = 0; i < n; i++) {
-        items[i] = g_ptr_array_index(sorted, i);
-        sizes[i] = items[i]->size;
-        counts[i] = items[i]->item_count;
+    ctx->root_node = root;
+    ctx->cur_node = root;
+    ctx->scan = sc;
+}
+
+static void da_refresh_cur_files(DuaCtx *ctx) {
+    if (!ctx->cur_node) {
+        ctx->cur_files_len = 0;
+        ctx->cur_files_owner = NULL;
+        return;
     }
-    pthread_mutex_unlock(&ctx->lock);
-    g_ptr_array_free(sorted, TRUE);
+    if (ctx->cur_files_owner == ctx->cur_node) return;
 
-    char *total_sz_str = format_size((goffset)cur_size, FALSE);
+    ctx->cur_files_len = 0;
+    fm_arena_reset(&ctx->file_arena);
+    ctx->cur_files_owner = ctx->cur_node;
+
+    char dir_path[PATH_MAX];
+    da_build_node_path(ctx->cur_node, dir_path, sizeof(dir_path));
+
+    DIR *dp = opendir(dir_path);
+    if (!dp) return;
+    int dfd = dirfd(dp);
+
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *dname = de->d_name;
+        if (fm_is_dot_entry(dname)) continue;
+#ifdef DT_DIR
+        if (de->d_type == DT_DIR) continue;
+#endif
+        struct stat st;
+        if (fstatat(dfd, dname, &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISDIR(st.st_mode))
+            continue;
+
+        if (ctx->cur_files_len == ctx->cur_files_cap) {
+            ctx->cur_files_cap = ctx->cur_files_cap ? ctx->cur_files_cap * 2 : 32;
+            ctx->cur_files = g_realloc(ctx->cur_files, ctx->cur_files_cap * sizeof(DaViewItem));
+        }
+        uint64_t sz = (uint64_t)st.st_blocks * 512u;
+        if (sz == 0 && st.st_size > 0 && S_ISLNK(st.st_mode))
+            sz = (uint64_t)st.st_size;
+
+        DaViewItem *vi = &ctx->cur_files[ctx->cur_files_len++];
+        vi->name = fm_arena_strdup(&ctx->file_arena, dname);
+        vi->node = NULL;
+        vi->size = sz;
+        vi->items = 1;
+        vi->is_dir = false;
+    }
+    closedir(dp);
+}
+
+static int da_cmp_view_desc(const void *a, const void *b) {
+    const DaViewItem *va = (const DaViewItem *)a;
+    const DaViewItem *vb = (const DaViewItem *)b;
+    if (va->size != vb->size) return (vb->size > va->size) ? 1 : -1;
+    return strcasecmp(va->name, vb->name);
+}
+
+static uint64_t da_fnv1a_path(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint64_t)*p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool da_get_cache_path(const char *root_path, char *out, size_t out_sz, bool ensure_dir) {
+    const char *home = getenv("HOME");
+    if (!home || !*home) return false;
+
+    char d1[PATH_MAX], d2[PATH_MAX];
+    fm_join_path(d1, sizeof(d1), home, ".cache");
+    fm_join_path(d2, sizeof(d2), d1, "da");
+    if (ensure_dir) {
+        mkdir(d1, 0755);
+        mkdir(d2, 0755);
+    }
+    uint64_t h = da_fnv1a_path(root_path);
+    char fname[32];
+    snprintf(fname, sizeof(fname), "%016llx.cache", (unsigned long long)h);
+    fm_join_path(out, out_sz, d2, fname);
+    return true;
+}
+
+static void da_save_node_rec(FILE *fp, const DaNode *n) {
+    DaCacheNodeHdr hdr;
+    hdr.size = n->size;
+    hdr.items = n->items;
+    hdr.mtime_sec = n->mtime_sec;
+    hdr.name_len = (uint32_t)strlen(n->name);
+    uint32_t nchild = 0;
+    for (DaNode *c = n->first_child; c; c = c->next_sibling) nchild++;
+    hdr.nchild = nchild;
+    fwrite(&hdr, sizeof(hdr), 1, fp);
+    fwrite(n->name, 1, hdr.name_len, fp);
+    for (DaNode *c = n->first_child; c; c = c->next_sibling) {
+        da_save_node_rec(fp, c);
+    }
+}
+
+static void da_save_cache(const DuaCtx *ctx) {
+    if (!ctx->root_node) return;
+    char cpath[PATH_MAX];
+    if (!da_get_cache_path(ctx->root_path, cpath, sizeof(cpath), true)) return;
+    FILE *fp = fopen(cpath, "wb");
+    if (!fp) return;
+    char *iobuf = g_malloc(DA_CACHE_IO_BUF);
+    setvbuf(fp, iobuf, _IOFBF, DA_CACHE_IO_BUF);
+    static const char magic[4] = {'D', 'A', 'C', '3'};
+    uint32_t rlen = (uint32_t)strlen(ctx->root_path);
+    fwrite(magic, 1, 4, fp);
+    fwrite(&rlen, sizeof(uint32_t), 1, fp);
+    fwrite(ctx->root_path, 1, rlen, fp);
+    da_save_node_rec(fp, ctx->root_node);
+    fclose(fp);
+    g_free(iobuf);
+}
+
+static DaNode *da_load_node_rec(FILE *fp, FmArena *a, DaNode *parent) {
+    DaCacheNodeHdr hdr;
+    if (fread(&hdr, sizeof(hdr), 1, fp) != 1) return NULL;
+    if (hdr.name_len >= PATH_MAX) return NULL;
+
+    char *name = fm_arena_alloc(a, (size_t)hdr.name_len + 1, 1);
+    if (hdr.name_len > 0 && fread(name, 1, hdr.name_len, fp) != hdr.name_len) return NULL;
+    name[hdr.name_len] = '\0';
+
+    DaNode *n = fm_arena_alloc(a, sizeof(DaNode), _Alignof(DaNode));
+    n->size = hdr.size;
+    n->items = hdr.items;
+    n->mtime_sec = hdr.mtime_sec;
+    n->name = name;
+    n->parent = parent;
+    n->first_child = NULL;
+    n->next_sibling = NULL;
+
+    for (uint32_t i = 0; i < hdr.nchild; i++) {
+        DaNode *child = da_load_node_rec(fp, a, n);
+        if (!child) return NULL;
+        child->next_sibling = n->first_child;
+        n->first_child = child;
+    }
+    return n;
+}
+
+static bool da_load_cache(DuaCtx *ctx) {
+    char cpath[PATH_MAX];
+    if (!da_get_cache_path(ctx->root_path, cpath, sizeof(cpath), false)) return false;
+    FILE *fp = fopen(cpath, "rb");
+    if (!fp) return false;
+    char *iobuf = g_malloc(DA_CACHE_IO_BUF);
+    setvbuf(fp, iobuf, _IOFBF, DA_CACHE_IO_BUF);
+
+    char magic[4];
+    uint32_t rlen = 0;
+    if (fread(magic, 1, 4, fp) != 4 || memcmp(magic, "DAC3", 4) != 0 ||
+        fread(&rlen, sizeof(uint32_t), 1, fp) != 1 || rlen >= PATH_MAX) {
+        fclose(fp);
+        g_free(iobuf);
+        return false;
+    }
+    char rbuf[PATH_MAX];
+    if (fread(rbuf, 1, rlen, fp) != rlen) {
+        fclose(fp);
+        g_free(iobuf);
+        return false;
+    }
+    rbuf[rlen] = '\0';
+    if (strcmp(rbuf, ctx->root_path) != 0) {
+        fclose(fp);
+        g_free(iobuf);
+        return false;
+    }
+
+    da_stop_scan(ctx);
+    da_reset_all_arenas(ctx);
+    DaNode *root = da_load_node_rec(fp, &ctx->arena, NULL);
+    fclose(fp);
+    g_free(iobuf);
+    if (!root) {
+        da_reset_all_arenas(ctx);
+        return false;
+    }
+
+    ctx->root_node = root;
+    ctx->cur_node = root;
+    ctx->cur_files_owner = NULL;
+    ctx->from_cache = true;
+    return true;
+}
+
+static bool da_cache_dir_fresh(const DaNode *n, char *path, size_t path_len) {
+    if (da_is_virtual_fs_path(path, path_len)) return true;
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    if ((int64_t)st.st_mtime != n->mtime_sec) return false;
+
+    for (DaNode *c = n->first_child; c; c = c->next_sibling) {
+        size_t nlen = strlen(c->name);
+        size_t saved = path_len;
+        if (path_len == 1 && path[0] == '/') {
+            if (1 + nlen >= PATH_MAX) return false;
+            memcpy(path + 1, c->name, nlen);
+            path[1 + nlen] = '\0';
+            if (!da_cache_dir_fresh(c, path, 1 + nlen)) return false;
+        } else {
+            if (path_len + 1 + nlen >= PATH_MAX) return false;
+            path[path_len] = '/';
+            memcpy(path + path_len + 1, c->name, nlen);
+            path[path_len + 1 + nlen] = '\0';
+            if (!da_cache_dir_fresh(c, path, path_len + 1 + nlen)) return false;
+        }
+        path[saved] = '\0';
+    }
+    return true;
+}
+
+static bool da_cache_is_fresh(const DaNode *root) {
+    if (!root) return false;
+    char path[PATH_MAX];
+    size_t len = strlen(root->name);
+    if (len >= sizeof(path)) return false;
+    memcpy(path, root->name, len + 1);
+    return da_cache_dir_fresh(root, path, len);
+}
+
+static void dua_refresh_view(DuaCtx *ctx, const DaNode *select_node) {
+    if (!ctx || ctx->closed || !ctx->cur_node || !ctx->store) return;
+
+    ctx->view_len = 0;
+    ctx->cur_size = 0;
+    ctx->cur_items = 0;
+
+    da_refresh_cur_files(ctx);
+
+    uint64_t scanned_entries = 0;
+    bool done = true;
+    if (ctx->scan) {
+        pthread_mutex_lock(&ctx->scan->mu);
+        done = ctx->scan->done;
+        scanned_entries = ctx->scan->scanned_entries;
+    } else {
+        scanned_entries = ctx->root_node ? ctx->root_node->items : 0;
+    }
+
+    ctx->cur_size = ctx->cur_node->size;
+    ctx->cur_items = ctx->cur_node->items;
+    size_t nchild = 0;
+    for (DaNode *c = ctx->cur_node->first_child; c; c = c->next_sibling) nchild++;
+    size_t total = nchild + ctx->cur_files_len;
+    if (total > ctx->view_cap) {
+        ctx->view_cap = total < 64 ? 64 : total;
+        ctx->view = g_realloc(ctx->view, ctx->view_cap * sizeof(DaViewItem));
+    }
+    for (DaNode *c = ctx->cur_node->first_child; c; c = c->next_sibling) {
+        DaViewItem *vi = &ctx->view[ctx->view_len++];
+        vi->name = c->name;
+        vi->node = c;
+        vi->size = c->size;
+        vi->items = c->items;
+        vi->is_dir = true;
+    }
+    if (ctx->scan) {
+        pthread_mutex_unlock(&ctx->scan->mu);
+    }
+
+    if (ctx->cur_files_len > 0) {
+        memcpy(ctx->view + ctx->view_len, ctx->cur_files, ctx->cur_files_len * sizeof(DaViewItem));
+        ctx->view_len += ctx->cur_files_len;
+    }
+
+    if (ctx->view_len > 1) {
+        qsort(ctx->view, ctx->view_len, sizeof(DaViewItem), da_cmp_view_desc);
+    }
+
+    char cur_path[PATH_MAX];
+    da_build_node_path(ctx->cur_node, cur_path, sizeof(cur_path));
+
+    char *total_sz_str = format_size((goffset)ctx->cur_size, FALSE);
     char *header_txt = g_strdup_printf("%s  —  %s (%llu items)",
-                                       cur->full_path, total_sz_str, (unsigned long long)cur_items);
+                                       cur_path, total_sz_str, (unsigned long long)ctx->cur_items);
     gtk_label_set_text(GTK_LABEL(ctx->path_lbl), header_txt);
-    gtk_widget_set_sensitive(ctx->up_btn, cur->parent != NULL);
+    gtk_widget_set_sensitive(ctx->up_btn, ctx->cur_node->parent != NULL);
     g_free(total_sz_str);
     g_free(header_txt);
 
     gtk_list_store_clear(ctx->store);
-    for (guint i = 0; i < n; i++) {
-        DuaNode *it = items[i];
-        GdkPixbuf *pix = get_cached_icon_by_ext(it->is_dir, it->name, 18);
-        char *sz_str = format_size((goffset)sizes[i], FALSE);
-        int pct = (cur_size > 0) ? (int)((sizes[i] * 100.0) / cur_size + 0.5) : 0;
+    int select_idx = 0;
+
+    for (size_t i = 0; i < ctx->view_len; i++) {
+        const DaViewItem *vi = &ctx->view[i];
+        if (select_node && vi->node == select_node) {
+            select_idx = (int)i;
+        }
+        char full_path[PATH_MAX];
+        fm_join_path(full_path, sizeof(full_path), cur_path, vi->name);
+
+        GdkPixbuf *pix = get_cached_icon_by_ext(vi->is_dir, vi->name, 18);
+        char *sz_str = format_size((goffset)vi->size, FALSE);
+        int pct = (ctx->cur_size > 0) ? (int)((vi->size * 100.0) / ctx->cur_size + 0.5) : 0;
         if (pct > 100) pct = 100;
         char pct_str[16];
-        snprintf(pct_str, sizeof(pct_str), "%.1f%%", (cur_size > 0) ? (sizes[i] * 100.0) / cur_size : 0.0);
+        snprintf(pct_str, sizeof(pct_str), "%.1f%%",
+                 (ctx->cur_size > 0) ? (vi->size * 100.0) / ctx->cur_size : 0.0);
 
         char items_str[32];
-        if (it->is_dir) {
-            snprintf(items_str, sizeof(items_str), "%llu", (unsigned long long)counts[i]);
+        if (vi->is_dir) {
+            snprintf(items_str, sizeof(items_str), "%llu", (unsigned long long)vi->items);
         } else {
             items_str[0] = '\0';
         }
@@ -6528,68 +8300,88 @@ static void dua_refresh_view(DuaCtx *ctx) {
         gtk_list_store_append(ctx->store, &iter);
         gtk_list_store_set(ctx->store, &iter,
                            DUA_COL_ICON, pix,
-                           DUA_COL_NAME, it->name,
+                           DUA_COL_NAME, vi->name,
                            DUA_COL_SIZE_STR, sz_str,
                            DUA_COL_PCT, pct,
                            DUA_COL_PCT_STR, pct_str,
                            DUA_COL_ITEMS, items_str,
-                           DUA_COL_NODE_PTR, it,
+                           DUA_COL_FULL_PATH, full_path,
+                           DUA_COL_IS_DIR, (gboolean)vi->is_dir,
+                           DUA_COL_NODE_PTR, (gpointer)vi->node,
+                           DUA_COL_SIZE_VAL, (guint64)vi->size,
                            -1);
 
         if (pix) g_object_unref(pix);
         g_free(sz_str);
     }
 
-    GtkTreeIter first;
-    if (gtk_tree_model_get_iter_first(GTK_TREE_MODEL(ctx->store), &first)) {
-        GtkTreePath *p = gtk_tree_model_get_path(GTK_TREE_MODEL(ctx->store), &first);
+    if (ctx->view_len > 0) {
+        GtkTreePath *p = gtk_tree_path_new_from_indices(select_idx, -1);
         GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
         gtk_tree_selection_select_path(sel, p);
         gtk_tree_view_set_cursor(GTK_TREE_VIEW(ctx->tree_view), p, NULL, FALSE);
+        gtk_tree_view_scroll_to_cell(GTK_TREE_VIEW(ctx->tree_view), p, NULL, FALSE, 0, 0);
         gtk_tree_path_free(p);
     }
 
-    char status_buf[128];
-    snprintf(status_buf, sizeof(status_buf), "%s (%llu entries)",
-             done ? "Scan complete" : "Scanning...", (unsigned long long)total_scanned);
+    char status_buf[160];
+    if (!done) {
+        snprintf(status_buf, sizeof(status_buf), "Scanning... (%llu items)",
+                 (unsigned long long)scanned_entries);
+    } else if (ctx->from_cache) {
+        snprintf(status_buf, sizeof(status_buf), "Cached (%llu items) — r to rescan",
+                 (unsigned long long)scanned_entries);
+    } else {
+        snprintf(status_buf, sizeof(status_buf), "Scan complete (%llu items)",
+                 (unsigned long long)scanned_entries);
+    }
     gtk_label_set_text(GTK_LABEL(ctx->status_lbl), status_buf);
-
-    g_free(items);
-    g_free(sizes);
-    g_free(counts);
 }
 
 static gboolean dua_timer_tick(gpointer data) {
     DuaCtx *ctx = data;
     if (!ctx || ctx->closed) return G_SOURCE_REMOVE;
 
-    dua_refresh_view(ctx);
+    uint64_t ver = 0;
+    uint64_t entries = 0;
+    bool done = da_scan_is_done(ctx, &ver, &entries);
 
-    pthread_mutex_lock(&ctx->lock);
-    gboolean done = ctx->scan_done;
-    pthread_mutex_unlock(&ctx->lock);
-
-    if (done) {
-        ctx->timer_id = 0;
-        return G_SOURCE_REMOVE;
+    if (!done) {
+        if (ver != ctx->last_scan_ver) {
+            ctx->last_scan_ver = ver;
+            dua_refresh_view(ctx, NULL);
+        }
+        return G_SOURCE_CONTINUE;
     }
-    return G_SOURCE_CONTINUE;
+
+    ctx->last_scan_ver = ver;
+    da_stop_scan(ctx);
+    if (ctx->need_cache_save) {
+        da_save_cache(ctx);
+        ctx->need_cache_save = false;
+    }
+    dua_refresh_view(ctx, NULL);
+    ctx->timer_id = 0;
+    return G_SOURCE_REMOVE;
 }
 
-static DuaNode *dua_get_selected_node(DuaCtx *ctx) {
-    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
-    GtkTreeModel *model = NULL;
-    GtkTreeIter iter;
-    if (!gtk_tree_selection_get_selected(sel, &model, &iter)) return NULL;
-    gpointer ptr = NULL;
-    gtk_tree_model_get(model, &iter, DUA_COL_NODE_PTR, &ptr, -1);
-    return (DuaNode *)ptr;
+static void dua_rescan(DuaCtx *ctx) {
+    if (ctx->timer_id > 0) {
+        g_source_remove(ctx->timer_id);
+        ctx->timer_id = 0;
+    }
+    da_start_scan(ctx);
+    ctx->need_cache_save = true;
+    dua_refresh_view(ctx, NULL);
+    ctx->timer_id = g_timeout_add(120, dua_timer_tick, ctx);
 }
 
 static void dua_go_up(DuaCtx *ctx) {
-    if (ctx->current_node && ctx->current_node->parent) {
-        ctx->current_node = ctx->current_node->parent;
-        dua_refresh_view(ctx);
+    if (ctx->cur_node && ctx->cur_node->parent) {
+        const DaNode *prev = ctx->cur_node;
+        ctx->cur_node = ctx->cur_node->parent;
+        ctx->cur_files_owner = NULL;
+        dua_refresh_view(ctx, prev);
     }
 }
 
@@ -6599,40 +8391,64 @@ static void on_dua_up_clicked(GtkButton *btn, gpointer data) {
 }
 
 static void dua_activate_selected(DuaCtx *ctx, gboolean open_in_fm) {
-    DuaNode *node = dua_get_selected_node(ctx);
-    if (!node) return;
+    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
+    GtkTreeModel *model = NULL;
+    GtkTreeIter iter;
+    if (!gtk_tree_selection_get_selected(sel, &model, &iter)) return;
+
+    char *full_path = NULL;
+    gboolean is_dir = FALSE;
+    gpointer node_ptr = NULL;
+    gtk_tree_model_get(model, &iter,
+                       DUA_COL_FULL_PATH, &full_path,
+                       DUA_COL_IS_DIR, &is_dir,
+                       DUA_COL_NODE_PTR, &node_ptr,
+                       -1);
+    if (!full_path) return;
 
     if (open_in_fm) {
-        char *target = g_strdup(node->full_path);
-        gboolean is_dir = node->is_dir;
         gtk_dialog_response(GTK_DIALOG(ctx->dialog), GTK_RESPONSE_CLOSE);
         if (is_dir) {
-            navigate_to(target, TRUE);
+            navigate_to(full_path, TRUE);
         } else {
-            char *parent = g_path_get_dirname(target);
-            navigate_and_select(parent, target);
+            char *parent = g_path_get_dirname(full_path);
+            navigate_and_select(parent, full_path);
             g_free(parent);
         }
-        g_free(target);
+        g_free(full_path);
         return;
     }
 
-    if (node->is_dir) {
-        ctx->current_node = node;
-        dua_refresh_view(ctx);
+    if (is_dir && node_ptr) {
+        ctx->cur_node = (DaNode *)node_ptr;
+        ctx->cur_files_owner = NULL;
+        dua_refresh_view(ctx, NULL);
     } else {
-        char *target = g_strdup(node->full_path);
         gtk_dialog_response(GTK_DIALOG(ctx->dialog), GTK_RESPONSE_CLOSE);
-        open_file_or_binary(target);
-        g_free(target);
+        open_file_or_binary(full_path);
     }
+    g_free(full_path);
 }
 
 static void dua_trash_selected(DuaCtx *ctx) {
-    DuaNode *node = dua_get_selected_node(ctx);
-    if (!node || !node->parent) return;
+    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
+    GtkTreeModel *model = NULL;
+    GtkTreeIter iter;
+    if (!gtk_tree_selection_get_selected(sel, &model, &iter)) return;
 
-    GFile *f = g_file_new_for_path(node->full_path);
+    char *full_path = NULL;
+    gboolean is_dir = FALSE;
+    gpointer node_ptr = NULL;
+    guint64 item_size = 0;
+    gtk_tree_model_get(model, &iter,
+                       DUA_COL_FULL_PATH, &full_path,
+                       DUA_COL_IS_DIR, &is_dir,
+                       DUA_COL_NODE_PTR, &node_ptr,
+                       DUA_COL_SIZE_VAL, &item_size,
+                       -1);
+    if (!full_path) return;
+
+    GFile *f = g_file_new_for_path(full_path);
     GError *err = NULL;
     gboolean ok = g_file_trash(f, NULL, &err);
     if (!ok) {
@@ -6645,20 +8461,42 @@ static void dua_trash_selected(DuaCtx *ctx) {
         }
     }
     g_object_unref(f);
+    g_free(full_path);
 
     if (ok) {
-        pthread_mutex_lock(&ctx->lock);
-        guint64 rem_size = node->size;
-        guint64 rem_items = node->item_count + 1;
-        DuaNode *parent = node->parent;
-        for (DuaNode *p = parent; p != NULL; p = p->parent) {
-            p->size = (p->size >= rem_size) ? (p->size - rem_size) : 0;
-            p->item_count = (p->item_count >= rem_items) ? (p->item_count - rem_items) : 0;
+        if (ctx->scan) pthread_mutex_lock(&ctx->scan->mu);
+        uint64_t rem_size = item_size;
+        uint64_t rem_items = 1;
+        if (is_dir && node_ptr) {
+            DaNode *node = (DaNode *)node_ptr;
+            rem_size = node->size;
+            rem_items = node->items + 1;
+            DaNode *parent = node->parent;
+            if (parent) {
+                DaNode **pp = &parent->first_child;
+                while (*pp) {
+                    if (*pp == node) {
+                        *pp = node->next_sibling;
+                        break;
+                    }
+                    pp = &(*pp)->next_sibling;
+                }
+            }
         }
-        g_ptr_array_remove(parent->children, node);
-        pthread_mutex_unlock(&ctx->lock);
+        for (DaNode *p = ctx->cur_node; p != NULL; p = p->parent) {
+            p->size = (p->size >= rem_size) ? (p->size - rem_size) : 0;
+            p->items = (p->items >= rem_items) ? (p->items - rem_items) : 0;
+        }
+        if (ctx->scan) pthread_mutex_unlock(&ctx->scan->mu);
 
-        dua_refresh_view(ctx);
+        ctx->cur_files_owner = NULL;
+        ctx->from_cache = false;
+        if (!ctx->scan) {
+            da_save_cache(ctx);
+        } else {
+            ctx->need_cache_save = true;
+        }
+        dua_refresh_view(ctx, NULL);
         load_bookmarks();
         refresh_dir();
     }
@@ -6681,6 +8519,11 @@ static gboolean on_dua_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
     GdkModifierType mods = ev->state & gtk_accelerator_get_default_mod_mask();
     guint keyval = (ev->keyval >= 0xFF00) ? ev->keyval : gdk_keyval_to_lower(ev->keyval);
 
+    if (mods == 0 && (keyval == GDK_KEY_r || keyval == GDK_KEY_Cyrillic_ka)) {
+        dua_rescan(ctx);
+        return TRUE;
+    }
+
     if (app.binds[ACT_UP].id && app.binds[ACT_UP].keyval == keyval && app.binds[ACT_UP].mods == mods) {
         dua_go_up(ctx);
         return TRUE;
@@ -6693,10 +8536,7 @@ static gboolean on_dua_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
             return TRUE;
         }
         if (arrow == GDK_KEY_Right) {
-            DuaNode *node = dua_get_selected_node(ctx);
-            if (node && node->is_dir) {
-                dua_activate_selected(ctx, FALSE);
-            }
+            dua_activate_selected(ctx, FALSE);
             return TRUE;
         }
         dispatch_arrow_to_widget(ctx->tree_view, arrow);
@@ -6708,11 +8548,8 @@ static gboolean on_dua_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
         return TRUE;
     }
     if (ev->keyval == GDK_KEY_Right) {
-        DuaNode *node = dua_get_selected_node(ctx);
-        if (node && node->is_dir) {
-            dua_activate_selected(ctx, FALSE);
-            return TRUE;
-        }
+        dua_activate_selected(ctx, FALSE);
+        return TRUE;
     }
     if (ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter) {
         gboolean ctrl = (ev->state & GDK_CONTROL_MASK) != 0;
@@ -6735,17 +8572,12 @@ static void open_disk_usage_dialog(void) {
     }
 
     DuaCtx *ctx = g_new0(DuaCtx, 1);
-    pthread_mutex_init(&ctx->lock, NULL);
-    ctx->cancellable = g_cancellable_new();
+    if (!realpath(root_dir, ctx->root_path)) {
+        snprintf(ctx->root_path, sizeof(ctx->root_path), "%s", root_dir);
+    }
+    g_free(root_dir);
 
-    ctx->root_node = g_new0(DuaNode, 1);
-    ctx->root_node->name = g_path_get_basename(root_dir);
-    ctx->root_node->full_path = root_dir;
-    ctx->root_node->is_dir = TRUE;
-    ctx->root_node->children = g_ptr_array_new_with_free_func(free_dua_node);
-    ctx->current_node = ctx->root_node;
-
-    char *title = g_strdup_printf("Disk Usage (dua) — %s", is_in_trash() ? "Trash" : root_dir);
+    char *title = g_strdup_printf("Disk Usage (da) — %s", is_in_trash() ? "Trash" : ctx->root_path);
     ctx->dialog = gtk_dialog_new();
     gtk_window_set_transient_for(GTK_WINDOW(ctx->dialog), GTK_WINDOW(app.window));
     gtk_window_set_modal(GTK_WINDOW(ctx->dialog), TRUE);
@@ -6768,7 +8600,7 @@ static void open_disk_usage_dialog(void) {
     GtkWidget *top_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     ctx->up_btn = gtk_button_new_with_label("Up (..)");
     gtk_widget_set_sensitive(ctx->up_btn, FALSE);
-    ctx->path_lbl = gtk_label_new(root_dir);
+    ctx->path_lbl = gtk_label_new(ctx->root_path);
     gtk_label_set_ellipsize(GTK_LABEL(ctx->path_lbl), PANGO_ELLIPSIZE_START);
     gtk_widget_set_halign(ctx->path_lbl, GTK_ALIGN_FILL);
     gtk_label_set_xalign(GTK_LABEL(ctx->path_lbl), 0.0f);
@@ -6778,7 +8610,17 @@ static void open_disk_usage_dialog(void) {
     gtk_box_pack_start(GTK_BOX(top_box), ctx->path_lbl, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(content), top_box, FALSE, FALSE, 0);
 
-    ctx->store = gtk_list_store_new(DUA_NUM_COLS, GDK_TYPE_PIXBUF, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_INT, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_POINTER);
+    ctx->store = gtk_list_store_new(DUA_NUM_COLS,
+                                    GDK_TYPE_PIXBUF,
+                                    G_TYPE_STRING,
+                                    G_TYPE_STRING,
+                                    G_TYPE_INT,
+                                    G_TYPE_STRING,
+                                    G_TYPE_STRING,
+                                    G_TYPE_STRING,
+                                    G_TYPE_BOOLEAN,
+                                    G_TYPE_POINTER,
+                                    G_TYPE_UINT64);
     ctx->tree_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(ctx->store));
     gtk_tree_view_set_enable_search(GTK_TREE_VIEW(ctx->tree_view), FALSE);
 
@@ -6821,7 +8663,7 @@ static void open_disk_usage_dialog(void) {
     gtk_label_set_ellipsize(GTK_LABEL(ctx->status_lbl), PANGO_ELLIPSIZE_END);
     gtk_widget_set_halign(ctx->status_lbl, GTK_ALIGN_FILL);
     gtk_label_set_xalign(GTK_LABEL(ctx->status_lbl), 0.0f);
-    GtkWidget *hint_lbl = gtk_label_new("Enter: Drill/Open  |  BackSpace: Up  |  Ctrl+Enter: Reveal in FM  |  Del: Trash  |  Esc: Close");
+    GtkWidget *hint_lbl = gtk_label_new("Enter: Drill/Open  |  BackSpace: Up  |  r: Rescan  |  Ctrl+Enter: Reveal  |  Del: Trash  |  Esc: Close");
     gtk_label_set_ellipsize(GTK_LABEL(hint_lbl), PANGO_ELLIPSIZE_END);
     gtk_widget_set_halign(hint_lbl, GTK_ALIGN_END);
     gtk_box_pack_start(GTK_BOX(bot_box), ctx->status_lbl, TRUE, TRUE, 0);
@@ -6832,8 +8674,14 @@ static void open_disk_usage_dialog(void) {
     g_signal_connect(ctx->tree_view, "row-activated", G_CALLBACK(on_dua_row_activated), ctx);
     g_signal_connect(ctx->dialog, "key-press-event", G_CALLBACK(on_dua_key_press), ctx);
 
-    ctx->worker = g_thread_new("dua-scanner", dua_scanner_worker, ctx);
-    ctx->timer_id = g_timeout_add(150, dua_timer_tick, ctx);
+    bool loaded = da_load_cache(ctx);
+    bool fresh = loaded && da_cache_is_fresh(ctx->root_node);
+    if (!fresh) {
+        da_start_scan(ctx);
+        ctx->need_cache_save = true;
+        ctx->timer_id = g_timeout_add(120, dua_timer_tick, ctx);
+    }
+    dua_refresh_view(ctx, NULL);
 
     gtk_widget_show_all(ctx->dialog);
     gtk_widget_grab_focus(ctx->tree_view);
@@ -6844,15 +8692,12 @@ static void open_disk_usage_dialog(void) {
         g_source_remove(ctx->timer_id);
         ctx->timer_id = 0;
     }
-    g_cancellable_cancel(ctx->cancellable);
-    if (ctx->worker) {
-        g_thread_join(ctx->worker);
-        ctx->worker = NULL;
-    }
+    da_stop_scan(ctx);
     gtk_widget_destroy(ctx->dialog);
-    g_object_unref(ctx->cancellable);
-    free_dua_node(ctx->root_node);
-    pthread_mutex_destroy(&ctx->lock);
+    g_free(ctx->view);
+    g_free(ctx->cur_files);
+    fm_arena_free(&ctx->file_arena);
+    da_free_all_arenas(ctx);
     g_free(ctx);
 }
 
