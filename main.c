@@ -1826,39 +1826,52 @@ static void open_file_or_binary(const char *path) {
         return;
     }
 
-    char *uri = g_filename_to_uri(path, NULL, NULL);
-    if (uri) {
-        GError *app_err = NULL;
-        if (!g_app_info_launch_default_for_uri(uri, NULL, &app_err)) {
-            char *xdg_argv[] = { "xdg-open", (char *)path, NULL };
-            GError *xdg_err = NULL;
-            if (g_spawn_async(app.current_dir, xdg_argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, &xdg_err)) {
-                set_status("Opened via xdg-open: %s", path);
-                if (app_err) g_error_free(app_err);
-                g_free(uri);
-                return;
-            }
-            if (xdg_err) g_error_free(xdg_err);
+    const char *work_dir = (app.current_dir && !is_in_trash()) ? app.current_dir : NULL;
+    GError *app_err = NULL;
+    gboolean launched = FALSE;
 
-            const char *work_dir = (app.current_dir && !is_in_trash()) ? app.current_dir : NULL;
-            char *q_path = g_shell_quote(path);
-            char *cmd = g_strdup_printf("nvim %s", q_path);
-            char *argv[] = { app.terminal_cmd ? app.terminal_cmd : "l-term", "-e", "/bin/sh", "-c", cmd, NULL };
-            GError *term_err = NULL;
-
-            if (g_spawn_async(work_dir, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, &term_err)) {
-                set_status("Opened in editor: %s", path);
-            } else {
-                set_status("Open error: %s", app_err ? app_err->message : "no handler");
-                if (term_err) g_error_free(term_err);
-            }
-
-            g_free(cmd);
-            g_free(q_path);
-            if (app_err) g_error_free(app_err);
+    GFile *file = g_file_new_for_path(path);
+    if (file) {
+        GAppInfo *handler = g_file_query_default_handler(file, NULL, &app_err);
+        if (handler) {
+            GList files_list = { .data = file, .next = NULL, .prev = NULL };
+            g_clear_error(&app_err);
+            launched = g_app_info_launch(handler, &files_list, NULL, &app_err);
+            g_object_unref(handler);
         }
-        g_free(uri);
+        g_object_unref(file);
     }
+
+    if (!launched) {
+        char *uri = g_filename_to_uri(path, NULL, NULL);
+        if (uri) {
+            g_clear_error(&app_err);
+            launched = g_app_info_launch_default_for_uri(uri, NULL, &app_err);
+            g_free(uri);
+        }
+    }
+
+    if (!launched) {
+        char *xdg_argv[] = { "xdg-open", (char *)path, NULL };
+        GError *xdg_err = NULL;
+        if (g_spawn_async(work_dir, xdg_argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, &xdg_err)) {
+            set_status("Opened via xdg-open: %s", path);
+            g_clear_error(&app_err);
+            return;
+        }
+        if (xdg_err) g_error_free(xdg_err);
+
+        char *argv[] = { app.terminal_cmd ? app.terminal_cmd : "l-term", "-e", "nvim", "--", (char *)path, NULL };
+        GError *term_err = NULL;
+
+        if (g_spawn_async(work_dir, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, &term_err)) {
+            set_status("Opened in editor: %s", path);
+        } else {
+            set_status("Open error: %s", app_err ? app_err->message : "no handler");
+            if (term_err) g_error_free(term_err);
+        }
+    }
+    g_clear_error(&app_err);
 }
 
 static void open_currently_selected(void) {
@@ -3417,6 +3430,81 @@ static void empty_trash_fully(void) {
     refresh_dir();
 }
 
+static void append_escaped_for_double_quotes(GString *out, const char *s) {
+    for (const char *p = s; *p; p++) {
+        if (*p == '\\' || *p == '"' || *p == '$' || *p == '`') {
+            g_string_append_c(out, '\\');
+        }
+        g_string_append_c(out, *p);
+    }
+}
+
+static void append_escaped_for_single_quotes(GString *out, const char *s) {
+    for (const char *p = s; *p; p++) {
+        if (*p == '\'') {
+            g_string_append(out, "'\\''");
+        } else {
+            g_string_append_c(out, *p);
+        }
+    }
+}
+
+static char *build_custom_action_cmd(const char *cmd_template, const char *path) {
+    GString *out = g_string_new(NULL);
+    gboolean replaced = FALSE;
+    char quote = 0;
+
+    for (const char *p = cmd_template; *p; p++) {
+        if (quote == 0 && *p == '\\' && p[1] != '\0') {
+            g_string_append_c(out, *p++);
+            g_string_append_c(out, *p);
+            continue;
+        }
+        if (quote == 0 && (*p == '\'' || *p == '"')) {
+            quote = *p;
+            g_string_append_c(out, *p);
+            continue;
+        }
+        if (quote != 0 && *p == quote) {
+            if (quote == '"' && p > cmd_template && p[-1] == '\\') {
+                g_string_append_c(out, *p);
+            } else {
+                quote = 0;
+                g_string_append_c(out, *p);
+            }
+            continue;
+        }
+        if (*p == '%' && p[1] == '%') {
+            g_string_append_c(out, '%');
+            p++;
+            continue;
+        }
+        if (*p == '%' && p[1] == 's') {
+            replaced = TRUE;
+            if (quote == '\'') {
+                append_escaped_for_single_quotes(out, path);
+            } else if (quote == '"') {
+                append_escaped_for_double_quotes(out, path);
+            } else {
+                char *q_path = g_shell_quote(path);
+                g_string_append(out, q_path);
+                g_free(q_path);
+            }
+            p++;
+            continue;
+        }
+        g_string_append_c(out, *p);
+    }
+
+    if (!replaced) {
+        char *q_path = g_shell_quote(path);
+        g_string_append_c(out, ' ');
+        g_string_append(out, q_path);
+        g_free(q_path);
+    }
+    return g_string_free(out, FALSE);
+}
+
 static void execute_custom_action(GtkMenuItem *item, gpointer data) {
     (void)item;
     char *cmd_template = (char *)data;
@@ -3426,13 +3514,7 @@ static void execute_custom_action(GtkMenuItem *item, gpointer data) {
         return;
     }
     char *path = sel->data;
-
-    char *full_cmd = NULL;
-    if (strstr(cmd_template, "%s")) {
-        full_cmd = g_strdup_printf(cmd_template, path);
-    } else {
-        full_cmd = g_strdup_printf("%s \"%s\"", cmd_template, path);
-    }
+    char *full_cmd = build_custom_action_cmd(cmd_template, path);
 
     char *argv[] = { "/bin/sh", "-c", full_cmd, NULL };
     GError *err = NULL;
@@ -3546,21 +3628,22 @@ static void on_menu_extract_archive(GtkMenuItem *item, gpointer data) {
     }
     char *path = sel->data;
     const char *ext = strrchr(path, '.');
-    char cmd[1024];
+    char *cmd = NULL;
     char *q_path = g_shell_quote(path);
 
     if (ext && g_ascii_strcasecmp(ext, ".zip") == 0) {
-        snprintf(cmd, sizeof(cmd), "unzip %s", q_path);
+        cmd = g_strdup_printf("unzip %s", q_path);
     } else if (ext && g_ascii_strcasecmp(ext, ".7z") == 0) {
-        snprintf(cmd, sizeof(cmd), "7z x %s", q_path);
+        cmd = g_strdup_printf("7z x %s", q_path);
     } else if (ext && g_ascii_strcasecmp(ext, ".rar") == 0) {
-        snprintf(cmd, sizeof(cmd), "unrar x %s", q_path);
+        cmd = g_strdup_printf("unrar x %s", q_path);
     } else {
-        snprintf(cmd, sizeof(cmd), "tar -xf %s", q_path);
+        cmd = g_strdup_printf("tar -xf %s", q_path);
     }
     g_free(q_path);
 
     run_command_with_progress("Extracting Archive...", cmd, "Archive extraction completed");
+    g_free(cmd);
     free_string_list(&sel);
 }
 
