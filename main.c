@@ -5444,9 +5444,9 @@ static void clear_typeahead(gboolean restore_status) {
         g_source_remove(app.typeahead_timeout_id);
         app.typeahead_timeout_id = 0;
     }
-    if (app.typeahead_active || app.typeahead_buf[0] != ' ') {
+    if (app.typeahead_active || app.typeahead_buf[0] != '\0') {
         app.typeahead_active = FALSE;
-        app.typeahead_buf[0] = ' ';
+        app.typeahead_buf[0] = '\0';
         if (restore_status) {
             update_status_bar_info();
         }
@@ -5622,12 +5622,12 @@ static gboolean on_main_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) 
         if (len > 0) {
             char *prev = g_utf8_find_prev_char(app.typeahead_buf, app.typeahead_buf + len);
             if (prev) {
-                *prev = ' ';
+                *prev = '\0';
             } else {
-                app.typeahead_buf[0] = ' ';
+                app.typeahead_buf[0] = '\0';
             }
         }
-        if (app.typeahead_buf[0] == ' ') {
+        if (app.typeahead_buf[0] == '\0') {
             clear_typeahead(TRUE);
         } else {
             typeahead_schedule_timeout();
@@ -5663,7 +5663,7 @@ static gboolean on_main_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) 
         char utf8[8];
         gint n = g_unichar_to_utf8((gunichar)uni, utf8);
         if (n > 0) {
-            utf8[n] = ' ';
+            utf8[n] = '\0';
             gsize cur = strlen(app.typeahead_buf);
             if (cur + (gsize)n < sizeof(app.typeahead_buf)) {
                 memcpy(app.typeahead_buf + cur, utf8, (gsize)n + 1);
