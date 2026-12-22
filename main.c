@@ -6429,7 +6429,7 @@ static void sf_append_name_markup(GString *gs, const char *name,
             sf_gstring_append_escaped(gs, name, pre);
             g_string_append(gs, "</span>");
         }
-        g_string_append(gs, "<span foreground='#e4bc6c' weight='bold'>");
+        g_string_append(gs, "<span foreground='#ffd166' weight='bold'>");
         sf_gstring_append_escaped(gs, sub, match_bytes);
         g_string_append(gs, "</span>");
         const char *rest = sub + match_bytes;
@@ -6448,7 +6448,7 @@ static void sf_append_name_markup(GString *gs, const char *name,
         uint32_t cp = sf_utf8_decode(p, &sp);
         uint32_t cq = *q ? sf_utf8_decode(q, &sq) : 0;
         if (*q && sf_cp_eq(cp, cq, case_sens)) {
-            g_string_append(gs, "<span foreground='#e4bc6c' weight='bold'>");
+            g_string_append(gs, "<span foreground='#ffd166' weight='bold'>");
             sf_gstring_append_escaped(gs, p, sp);
             g_string_append(gs, "</span>");
             q += sq;
@@ -6487,6 +6487,9 @@ static void sf_rebuild_and_render(BrootSearchCtx *ctx) {
 
     gtk_label_set_text(GTK_LABEL(ctx->root_lbl), ctx->root);
 
+    GtkAdjustment *vadj = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(ctx->tree_view));
+    gdouble saved_scroll = vadj ? gtk_adjustment_get_value(vadj) : 0.0;
+
     gtk_list_store_clear(ctx->store);
     GString *gs = g_string_sized_new(256);
     int best_idx = 0;
@@ -6501,11 +6504,11 @@ static void sf_rebuild_and_render(BrootSearchCtx *ctx) {
 
         g_string_truncate(gs, 0);
         if (r->flags & SF_RF_ROOT) {
-            g_string_append(gs, "<span foreground='#d0917d' weight='bold'>");
+            g_string_append(gs, "<span foreground='#ffab70' weight='bold'>");
             sf_gstring_append_escaped(gs, r->name, strlen(r->name));
             g_string_append(gs, "</span>");
         } else {
-            g_string_append(gs, "<span foreground='#6c6864'>");
+            g_string_append(gs, "<span foreground='#8b949e'>");
             for (int d = 0; d < r->depth; d++) {
                 if (d < SF_MAX_DEPTH_BITS && (r->branch_mask & (UINT64_C(1) << d))) {
                     g_string_append(gs, "│   ");
@@ -6517,26 +6520,26 @@ static void sf_rebuild_and_render(BrootSearchCtx *ctx) {
             g_string_append(gs, "</span>");
 
             if (r->flags & SF_RF_UNLISTED) {
-                g_string_append(gs, "<span foreground='#7d7873'>");
+                g_string_append(gs, "<span foreground='#9aa3ad'>");
                 sf_gstring_append_escaped(gs, r->name, strlen(r->name));
                 g_string_append(gs, "</span>");
             } else if (r->flags & SF_RF_SYMLINK) {
-                sf_append_name_markup(gs, r->name, "#d17a9e",
+                sf_append_name_markup(gs, r->name, "#f28ab2",
                                       (r->score > 0 ? raw_q : NULL));
                 if (r->link_target) {
-                    g_string_append(gs, "<span foreground='#d17a9e'> -&gt; </span>");
-                    g_string_append(gs, "<span foreground='#968a86'>");
+                    g_string_append(gs, "<span foreground='#f28ab2'> -&gt; </span>");
+                    g_string_append(gs, "<span foreground='#b8a9a2'>");
                     sf_gstring_append_escaped(gs, r->link_target, strlen(r->link_target));
                     g_string_append(gs, "</span>");
                 }
             } else if (r->flags & SF_RF_DIR) {
-                sf_append_name_markup(gs, r->name, "#d0917d",
+                sf_append_name_markup(gs, r->name, "#ffb48a",
                                       (r->score > 0 ? raw_q : NULL));
                 if (r->flags & SF_RF_HAS_MORE) {
-                    g_string_append(gs, "<span foreground='#7d7873'> ..</span>");
+                    g_string_append(gs, "<span foreground='#9aa3ad'> ..</span>");
                 }
             } else {
-                sf_append_name_markup(gs, r->name, "#c8c4be",
+                sf_append_name_markup(gs, r->name, "#ece6dc",
                                       (r->score > 0 ? raw_q : NULL));
             }
         }
@@ -6562,9 +6565,13 @@ static void sf_rebuild_and_render(BrootSearchCtx *ctx) {
         GtkTreePath *p = gtk_tree_path_new_from_indices(best_idx, -1);
         GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(ctx->tree_view));
         gtk_tree_selection_select_path(sel, p);
-        gtk_tree_view_set_cursor(GTK_TREE_VIEW(ctx->tree_view), p, NULL, FALSE);
-        gtk_tree_view_scroll_to_cell(GTK_TREE_VIEW(ctx->tree_view), p, NULL, FALSE, 0, 0);
         gtk_tree_path_free(p);
+    }
+    if (vadj && saved_scroll > 0.0) {
+        gdouble upper = gtk_adjustment_get_upper(vadj);
+        gdouble page = gtk_adjustment_get_page_size(vadj);
+        gdouble max_val = (upper > page) ? (upper - page) : 0.0;
+        gtk_adjustment_set_value(vadj, saved_scroll <= max_val ? saved_scroll : max_val);
     }
 
     char status_buf[160];
