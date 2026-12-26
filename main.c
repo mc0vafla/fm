@@ -2773,8 +2773,10 @@ static gboolean on_view_motion_notify(GtkWidget *widget, GdkEventMotion *ev, gpo
             if (gtk_drag_check_threshold(widget, (gint)drag_state.start_x, (gint)drag_state.start_y, (gint)ev->x, (gint)ev->y)) {
                 drag_state.dragging_active = TRUE;
 
-                GtkTargetList *targets = gtk_target_list_new(NULL, 0);
-                gtk_target_list_add_uri_targets(targets, 0);
+                static const GtkTargetEntry drag_targets[] = {
+                    { (gchar *)"text/uri-list", 0, 0 }
+                };
+                GtkTargetList *targets = gtk_target_list_new(drag_targets, 1);
 
                 gtk_drag_begin_with_coordinates(
                     widget, targets,
@@ -2800,20 +2802,24 @@ static gboolean on_view_button_release(GtkWidget *widget, GdkEventButton *ev, gp
 
 static void on_view_drag_data_get(GtkWidget *widget, GdkDragContext *context, GtkSelectionData *selection_data, guint info, guint time, gpointer user_data) {
     (void)widget; (void)context; (void)info; (void)time; (void)user_data;
+    GdkAtom target = gtk_selection_data_get_target(selection_data);
+    gchar *target_name = gdk_atom_name(target);
+    gboolean is_uri_list = (target_name && g_strcmp0(target_name, "text/uri-list") == 0);
+    g_free(target_name);
+    if (!is_uri_list) return;
+
     GList *sel = get_selected_paths();
     if (!sel) return;
 
-    GString *uri_list = g_string_new(NULL);
+    GPtrArray *uris = g_ptr_array_new_with_free_func(g_free);
     for (GList *l = sel; l != NULL; l = l->next) {
         const char *p = (const char *)l->data;
         char *uri = g_str_has_prefix(p, "trash:///") ? g_strdup(p) : g_filename_to_uri(p, NULL, NULL);
-        if (uri) {
-            g_string_append_printf(uri_list, "%s\r\n", uri);
-            g_free(uri);
-        }
+        if (uri) g_ptr_array_add(uris, uri);
     }
-    gtk_selection_data_set(selection_data, gtk_selection_data_get_target(selection_data), 8, (const guchar *)uri_list->str, (gint)uri_list->len);
-    g_string_free(uri_list, TRUE);
+    g_ptr_array_add(uris, NULL);
+    gtk_selection_data_set_uris(selection_data, (gchar **)uris->pdata);
+    g_ptr_array_free(uris, TRUE);
     free_string_list(&sel);
 }
 
