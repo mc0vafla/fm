@@ -7002,6 +7002,11 @@ int main(int argc, char **argv) {
 
     gtk_main();
 
+    if (app.chooser_mode != CHOOSER_MODE_NONE) {
+        fflush(stdout);
+        _exit(app.chooser_exit_code);
+    }
+
     cancel_status_dir_scan();
 
     if (app.dir_monitor) {
