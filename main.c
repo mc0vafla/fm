@@ -37,6 +37,13 @@ typedef enum {
     SORT_TIME
 } SortMode;
 
+typedef enum {
+    CHOOSER_MODE_NONE = 0,
+    CHOOSER_MODE_OPEN,
+    CHOOSER_MODE_SAVE,
+    CHOOSER_MODE_DIR
+} ChooserMode;
+
 enum {
     COL_PIXBUF,
     COL_NAME,
@@ -191,6 +198,14 @@ typedef struct {
     guint typeahead_timeout_id;
     gboolean typeahead_active;
 
+    ChooserMode chooser_mode;
+    gboolean chooser_multiple;
+    char *chooser_title;
+    char *chooser_current_name;
+    GtkWidget *chooser_name_entry;
+    GtkWidget *chooser_accept_btn;
+    int chooser_exit_code;
+
     gboolean is_quitting;
     pthread_mutex_t state_mutex;
 } AppState;
@@ -208,6 +223,8 @@ static void execute_action(ActionId act);
 static void open_settings_dialog(void);
 static void open_custom_actions_dialog(void);
 static void load_bookmarks(void);
+static void chooser_accept(void);
+static void chooser_cancel(void);
 static void switch_view_mode(ViewMode mode);
 static void update_status_bar_info(void);
 static void clear_typeahead(gboolean restore_status);
@@ -642,6 +659,9 @@ static void update_status_bar_info(void) {
         const char *path = sel->data;
         DirEntryItem *it = app.entry_map ? g_hash_table_lookup(app.entry_map, path) : NULL;
         if (it) {
+            if (!it->is_dir && app.chooser_mode == CHOOSER_MODE_SAVE && app.chooser_name_entry && GTK_IS_ENTRY(app.chooser_name_entry) && it->name) {
+                gtk_entry_set_text(GTK_ENTRY(app.chooser_name_entry), it->name);
+            }
             if (it->is_dir) {
                 set_status("Selected: %s (...) | Free space: %s | Items: %d",
                            it->name ? it->name : "", free_space, items_count);
@@ -1407,6 +1427,25 @@ static void open_file_or_binary(const char *path) {
 
     if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
         navigate_to(path, TRUE);
+        return;
+    }
+
+    if (app.chooser_mode != CHOOSER_MODE_NONE) {
+        if (app.chooser_mode == CHOOSER_MODE_OPEN) {
+            printf("%s\n", path);
+            fflush(stdout);
+            app.chooser_exit_code = 0;
+            if (app.window) gtk_widget_destroy(app.window);
+        } else if (app.chooser_mode == CHOOSER_MODE_SAVE) {
+            if (app.chooser_name_entry && GTK_IS_ENTRY(app.chooser_name_entry)) {
+                char *base = g_path_get_basename(path);
+                if (base) {
+                    gtk_entry_set_text(GTK_ENTRY(app.chooser_name_entry), base);
+                    g_free(base);
+                }
+            }
+            chooser_accept();
+        }
         return;
     }
 
@@ -5697,6 +5736,10 @@ static gboolean on_main_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) 
         if (clear_selection_if_any()) {
             return TRUE;
         }
+        if (app.chooser_mode != CHOOSER_MODE_NONE) {
+            chooser_cancel();
+            return TRUE;
+        }
     }
 
     if (ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter) {
@@ -5848,9 +5891,101 @@ static void on_scroll_value_changed(GtkAdjustment *adj, gpointer data) {
     app.scroll_thumb_debounce_id = g_timeout_add(140, scroll_thumb_debounce_cb, NULL);
 }
 
+static void chooser_cancel(void) {
+    app.chooser_exit_code = 1;
+    if (app.window) gtk_widget_destroy(app.window);
+}
+
+static void chooser_accept(void) {
+    if (app.chooser_mode == CHOOSER_MODE_DIR) {
+        GList *sel = get_selected_paths();
+        int printed = 0;
+        for (GList *l = sel; l != NULL; l = l->next) {
+            const char *p = (const char *)l->data;
+            if (p && g_file_test(p, G_FILE_TEST_IS_DIR) && !g_str_has_prefix(p, "trash:///")) {
+                printf("%s\n", p);
+                printed++;
+                if (!app.chooser_multiple) break;
+            }
+        }
+        free_string_list(&sel);
+        if (printed == 0 && app.current_dir && !is_in_trash()) {
+            printf("%s\n", app.current_dir);
+            printed = 1;
+        }
+        if (printed > 0) {
+            fflush(stdout);
+            app.chooser_exit_code = 0;
+            if (app.window) gtk_widget_destroy(app.window);
+        }
+        return;
+    }
+
+    if (app.chooser_mode == CHOOSER_MODE_SAVE) {
+        const char *name = (app.chooser_name_entry && GTK_IS_ENTRY(app.chooser_name_entry))
+            ? gtk_entry_get_text(GTK_ENTRY(app.chooser_name_entry))
+            : NULL;
+        if (!name || !name[0]) return;
+        char *out = NULL;
+        if (g_path_is_absolute(name)) {
+            out = g_strdup(name);
+        } else {
+            const char *base_dir = (app.current_dir && !is_in_trash()) ? app.current_dir : g_get_home_dir();
+            out = g_build_filename(base_dir, name, NULL);
+        }
+        if (out) {
+            printf("%s\n", out);
+            fflush(stdout);
+            g_free(out);
+            app.chooser_exit_code = 0;
+            if (app.window) gtk_widget_destroy(app.window);
+        }
+        return;
+    }
+
+    if (app.chooser_mode == CHOOSER_MODE_OPEN) {
+        GList *sel = get_selected_paths();
+        if (!sel) return;
+        guint count = g_list_length(sel);
+        if (count == 1) {
+            const char *p = (const char *)sel->data;
+            if (p && g_file_test(p, G_FILE_TEST_IS_DIR)) {
+                char *dir = g_strdup(p);
+                free_string_list(&sel);
+                navigate_to(dir, TRUE);
+                g_free(dir);
+                return;
+            }
+        }
+        int printed = 0;
+        for (GList *l = sel; l != NULL; l = l->next) {
+            const char *p = (const char *)l->data;
+            if (p && !g_str_has_prefix(p, "trash:///") && !g_file_test(p, G_FILE_TEST_IS_DIR)) {
+                printf("%s\n", p);
+                printed++;
+                if (!app.chooser_multiple) break;
+            }
+        }
+        free_string_list(&sel);
+        if (printed > 0) {
+            fflush(stdout);
+            app.chooser_exit_code = 0;
+            if (app.window) gtk_widget_destroy(app.window);
+        }
+    }
+}
+
 static void build_ui(void) {
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_title(GTK_WINDOW(app.window), "fm");
+    if (app.chooser_mode != CHOOSER_MODE_NONE) {
+        const char *default_title = (app.chooser_mode == CHOOSER_MODE_SAVE) ? "Save File" :
+                                    (app.chooser_mode == CHOOSER_MODE_DIR)  ? "Select Folder" : "Open File";
+        gtk_window_set_title(GTK_WINDOW(app.window),
+                             (app.chooser_title && app.chooser_title[0]) ? app.chooser_title : default_title);
+        gtk_window_set_role(GTK_WINDOW(app.window), "fm-chooser");
+    } else {
+        gtk_window_set_title(GTK_WINDOW(app.window), "fm");
+    }
     gtk_window_set_default_size(GTK_WINDOW(app.window), 850, 600);
     g_signal_connect(app.window, "destroy", G_CALLBACK(on_main_window_destroy), NULL);
     g_signal_connect(app.window, "key-press-event", G_CALLBACK(on_main_key_press), NULL);
@@ -5895,7 +6030,9 @@ static void build_ui(void) {
     gtk_tree_view_set_enable_search(GTK_TREE_VIEW(app.tree_view), FALSE);
 
     GtkTreeSelection *tree_sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(app.tree_view));
-    gtk_tree_selection_set_mode(tree_sel, GTK_SELECTION_MULTIPLE);
+    GtkSelectionMode sel_mode = (app.chooser_mode != CHOOSER_MODE_NONE && !app.chooser_multiple)
+                                ? GTK_SELECTION_SINGLE : GTK_SELECTION_MULTIPLE;
+    gtk_tree_selection_set_mode(tree_sel, sel_mode);
     g_signal_connect_swapped(tree_sel, "changed", G_CALLBACK(on_selection_changed), NULL);
     g_signal_connect(app.tree_view, "row-activated", G_CALLBACK(on_row_activated), NULL);
 
@@ -5927,7 +6064,7 @@ static void build_ui(void) {
 
     gtk_icon_view_set_pixbuf_column(GTK_ICON_VIEW(app.icon_view), COL_PIXBUF);
     gtk_icon_view_set_markup_column(GTK_ICON_VIEW(app.icon_view), COL_DISPLAY_NAME);
-    gtk_icon_view_set_selection_mode(GTK_ICON_VIEW(app.icon_view), GTK_SELECTION_MULTIPLE);
+    gtk_icon_view_set_selection_mode(GTK_ICON_VIEW(app.icon_view), sel_mode);
 
     GList *cells = gtk_cell_layout_get_cells(GTK_CELL_LAYOUT(app.icon_view));
     for (GList *l = cells; l != NULL; l = l->next) {
@@ -6006,6 +6143,38 @@ static void build_ui(void) {
     gtk_widget_set_margin_end(app.status_label, 6);
     gtk_widget_set_margin_bottom(app.status_label, 3);
     gtk_box_pack_start(GTK_BOX(vbox), app.status_label, FALSE, TRUE, 0);
+
+    if (app.chooser_mode != CHOOSER_MODE_NONE) {
+        GtkWidget *chooser_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        gtk_container_set_border_width(GTK_CONTAINER(chooser_bar), 6);
+
+        if (app.chooser_mode == CHOOSER_MODE_SAVE) {
+            GtkWidget *name_lbl = gtk_label_new("Name:");
+            app.chooser_name_entry = gtk_entry_new();
+            if (app.chooser_current_name && app.chooser_current_name[0]) {
+                gtk_entry_set_text(GTK_ENTRY(app.chooser_name_entry), app.chooser_current_name);
+            }
+            g_signal_connect_swapped(app.chooser_name_entry, "activate", G_CALLBACK(chooser_accept), NULL);
+            gtk_box_pack_start(GTK_BOX(chooser_bar), name_lbl, FALSE, FALSE, 0);
+            gtk_box_pack_start(GTK_BOX(chooser_bar), app.chooser_name_entry, TRUE, TRUE, 0);
+        } else {
+            GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+            gtk_box_pack_start(GTK_BOX(chooser_bar), spacer, TRUE, TRUE, 0);
+        }
+
+        GtkWidget *btn_cancel = gtk_button_new_with_label("Cancel");
+        g_signal_connect_swapped(btn_cancel, "clicked", G_CALLBACK(chooser_cancel), NULL);
+        gtk_box_pack_start(GTK_BOX(chooser_bar), btn_cancel, FALSE, FALSE, 0);
+
+        const char *accept_lbl = (app.chooser_mode == CHOOSER_MODE_SAVE) ? "Save" :
+                                 (app.chooser_mode == CHOOSER_MODE_DIR)  ? "Select" : "Open";
+        app.chooser_accept_btn = gtk_button_new_with_label(accept_lbl);
+        gtk_style_context_add_class(gtk_widget_get_style_context(app.chooser_accept_btn), "suggested-action");
+        g_signal_connect_swapped(app.chooser_accept_btn, "clicked", G_CALLBACK(chooser_accept), NULL);
+        gtk_box_pack_start(GTK_BOX(chooser_bar), app.chooser_accept_btn, FALSE, FALSE, 0);
+
+        gtk_box_pack_start(GTK_BOX(vbox), chooser_bar, FALSE, FALSE, 0);
+    }
 
     gtk_widget_show_all(app.window);
 
@@ -6697,12 +6866,37 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     gboolean dmenu_mode = FALSE;
     const char *dmenu_prompt = NULL;
+    const char *chooser_folder = NULL;
+    const char *pos_start_dir = NULL;
+    app.chooser_exit_code = 1;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dmenu") == 0 || strcmp(argv[i], "-dmenu") == 0) {
             dmenu_mode = TRUE;
         } else if ((strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--prompt") == 0) && i + 1 < argc) {
             dmenu_prompt = argv[++i];
+        } else if (strcmp(argv[i], "--chooser-open") == 0) {
+            app.chooser_mode = CHOOSER_MODE_OPEN;
+        } else if (strcmp(argv[i], "--chooser-save") == 0) {
+            app.chooser_mode = CHOOSER_MODE_SAVE;
+        } else if (strcmp(argv[i], "--chooser-dir") == 0) {
+            app.chooser_mode = CHOOSER_MODE_DIR;
+        } else if (strcmp(argv[i], "--multiple") == 0) {
+            app.chooser_multiple = TRUE;
+        } else if (strcmp(argv[i], "--title") == 0 && i + 1 < argc) {
+            g_free(app.chooser_title);
+            app.chooser_title = g_strdup(argv[++i]);
+        } else if (strcmp(argv[i], "--current-name") == 0 && i + 1 < argc) {
+            g_free(app.chooser_current_name);
+            app.chooser_current_name = g_strdup(argv[++i]);
+        } else if (strcmp(argv[i], "--current-folder") == 0 && i + 1 < argc) {
+            chooser_folder = argv[++i];
+        } else if (argv[i][0] != '-' && !pos_start_dir) {
+            pos_start_dir = argv[i];
         }
+    }
+
+    if (app.chooser_mode != CHOOSER_MODE_NONE) {
+        g_set_prgname("fm-chooser");
     }
 
     gtk_init(&argc, &argv);
@@ -6732,7 +6926,9 @@ int main(int argc, char **argv) {
     load_config();
     build_ui();
 
-    const char *start_dir = (argc > 1) ? argv[1] : g_get_home_dir();
+    const char *start_dir = (chooser_folder && chooser_folder[0] && g_file_test(chooser_folder, G_FILE_TEST_IS_DIR))
+                            ? chooser_folder
+                            : (pos_start_dir ? pos_start_dir : g_get_home_dir());
     app.startup_dir = g_strdup(start_dir ? start_dir : "/");
     g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, startup_deferred_idle, NULL, NULL);
 
@@ -6785,6 +6981,8 @@ int main(int argc, char **argv) {
     g_free(app.pending_select_path);
     g_free(app.cached_free_space_dir);
     g_free(app.cached_free_space_str);
+    g_free(app.chooser_title);
+    g_free(app.chooser_current_name);
 
     g_list_free_full(app.current_entries, free_dir_entry_item);
     g_cond_clear(&app.ffmpeg_cond);
@@ -6792,5 +6990,5 @@ int main(int argc, char **argv) {
     g_mutex_clear(&app.pixbuf_mutex);
     pthread_mutex_destroy(&app.state_mutex);
 
-    return 0;
+    return (app.chooser_mode != CHOOSER_MODE_NONE) ? app.chooser_exit_code : 0;
 }
