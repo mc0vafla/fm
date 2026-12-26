@@ -5975,6 +5975,62 @@ static void chooser_accept(void) {
     }
 }
 
+static guint main_window_sync_idle_id = 0;
+static gint last_main_win_w = 0;
+static gint last_main_win_h = 0;
+
+static gboolean main_window_sync_layout_idle(gpointer data) {
+    (void)data;
+    main_window_sync_idle_id = 0;
+    if (app.is_quitting || !app.window || !GTK_IS_WIDGET(app.window)) {
+        return G_SOURCE_REMOVE;
+    }
+    if (gtk_widget_get_visible(app.window)) {
+        gtk_widget_queue_resize(app.window);
+        gtk_widget_queue_draw(app.window);
+        if (app.content_stack && GTK_IS_WIDGET(app.content_stack)) {
+            gtk_widget_queue_draw(app.content_stack);
+        }
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void schedule_main_window_sync_layout(void) {
+    if (main_window_sync_idle_id == 0 && !app.is_quitting) {
+        main_window_sync_idle_id = g_idle_add_full(
+            G_PRIORITY_DEFAULT_IDLE, main_window_sync_layout_idle, NULL, NULL);
+    }
+}
+
+static gboolean on_main_window_focus_change(GtkWidget *widget, GdkEventFocus *event, gpointer data) {
+    (void)widget;
+    (void)event;
+    (void)data;
+    schedule_main_window_sync_layout();
+    return FALSE;
+}
+
+static gboolean on_main_window_state_event(GtkWidget *widget, GdkEventWindowState *event, gpointer data) {
+    (void)widget;
+    (void)data;
+    if (event && (event->changed_mask & (GDK_WINDOW_STATE_FOCUSED | GDK_WINDOW_STATE_MAXIMIZED |
+                                         GDK_WINDOW_STATE_FULLSCREEN | GDK_WINDOW_STATE_TILED))) {
+        schedule_main_window_sync_layout();
+    }
+    return FALSE;
+}
+
+static gboolean on_main_window_configure(GtkWidget *widget, GdkEventConfigure *event, gpointer data) {
+    (void)widget;
+    (void)data;
+    if (event && (event->width != last_main_win_w || event->height != last_main_win_h)) {
+        last_main_win_w = event->width;
+        last_main_win_h = event->height;
+        schedule_main_window_sync_layout();
+    }
+    return FALSE;
+}
+
 static void build_ui(void) {
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     if (app.chooser_mode != CHOOSER_MODE_NONE) {
@@ -5989,6 +6045,10 @@ static void build_ui(void) {
     gtk_window_set_default_size(GTK_WINDOW(app.window), 850, 600);
     g_signal_connect(app.window, "destroy", G_CALLBACK(on_main_window_destroy), NULL);
     g_signal_connect(app.window, "key-press-event", G_CALLBACK(on_main_key_press), NULL);
+    g_signal_connect(app.window, "focus-in-event", G_CALLBACK(on_main_window_focus_change), NULL);
+    g_signal_connect(app.window, "focus-out-event", G_CALLBACK(on_main_window_focus_change), NULL);
+    g_signal_connect(app.window, "window-state-event", G_CALLBACK(on_main_window_state_event), NULL);
+    g_signal_connect(app.window, "configure-event", G_CALLBACK(on_main_window_configure), NULL);
 
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(app.window), vbox);
@@ -6335,11 +6395,19 @@ static gboolean on_dmenu_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data)
 
 static void fm_apply_theme_css(void) {
     static const char *css =
-        "window, dialog, messagedialog, .background {"
+        "window, window:backdrop, dialog, dialog:backdrop, messagedialog, messagedialog:backdrop, .background, .background:backdrop {"
         "  background-color: #1c2124;"
         "  color: #dcd5c9;"
         "  border: none;"
         "  border-radius: 0px;"
+        "}"
+        "decoration, decoration:backdrop {"
+        "  margin: 0px;"
+        "  padding: 0px;"
+        "  border: none;"
+        "  border-radius: 0px;"
+        "  box-shadow: none;"
+        "  background: transparent;"
         "}"
         "headerbar, toolbar, .toolbar, statusbar, actionbar, .action-bar {"
         "  background-color: #23292d;"
